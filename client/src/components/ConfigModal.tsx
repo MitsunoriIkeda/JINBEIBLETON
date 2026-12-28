@@ -346,8 +346,33 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({ isOpen, focusedCar, on
                                     <input type="password" value={spliceToken} onChange={(e) => setSpliceToken(e.target.value)} className="config-input retro-text" placeholder="Optional Splice OAuth Token (Auto-scans ~/Splice too!)" />
                                 </div>
                                 <div className="config-group" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                    <label className="retro-text label-small" style={{ marginBottom: 0, whiteSpace: 'nowrap', width: '145px' }}>SAMPLE DIR:</label>
-                                    <input type="text" value={localSamplePath} onChange={(e) => setLocalSamplePath(e.target.value)} className="config-input retro-text" placeholder="~/Splice/sounds (Optional custom sample path)" />
+                                    <label className="retro-text label-small" style={{ marginBottom: 0, whiteSpace: 'nowrap', width: '145px', color: localSamplePath ? '#00ff88' : '#aaa' }}>SPLICE / SAMPLE:</label>
+                                    <input
+                                        type="text"
+                                        value={localSamplePath}
+                                        onChange={(e) => setLocalSamplePath(e.target.value)}
+                                        className="config-input retro-text"
+                                        style={{ flex: 1 }}
+                                        placeholder="未設定時は ~/Splice/sounds を自動スキャン"
+                                    />
+                                    <button
+                                        type="button"
+                                        className="model-card retro-text"
+                                        style={{ padding: '6px 10px', fontSize: '9px', whiteSpace: 'nowrap', background: 'rgba(0, 255, 170, 0.18)', border: '1px solid #00ffaa', color: '#00ffcc' }}
+                                        onClick={async () => {
+                                            try {
+                                                const electron = (window as any).require?.('electron');
+                                                if (electron?.ipcRenderer) {
+                                                    const picked = await electron.ipcRenderer.invoke('select-directory');
+                                                    if (picked) setLocalSamplePath(picked);
+                                                }
+                                            } catch (err) {
+                                                console.error('Folder picker error:', err);
+                                            }
+                                        }}
+                                    >
+                                        📁 フォルダ選択
+                                    </button>
                                 </div>
                                 <div className="config-group" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                                     <label className="retro-text label-small" style={{ marginBottom: 0, whiteSpace: 'nowrap', width: '145px' }}>FREESOUND KEY:</label>

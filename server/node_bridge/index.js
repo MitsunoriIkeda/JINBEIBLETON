@@ -821,8 +821,22 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 let loadedInstrumentName = existingDevs.length > 0 ? existingDevs[0].raw.name : null;
 
                 if (params.instrument_name && (!loadedInstrumentName || params.force_reload_instrument)) {
-                    // Search primary instrument/plugin categories FIRST before slower preset/user libraries
-                    let loaded = await loadBrowserDeviceByCategories(params.instrument_name, ["instruments", "plugins", "drums"]);
+                    let loaded = false;
+                    // Avoid loading an empty 'Drum Rack' shell when a real drum kit is needed!
+                    if (normalizeText(params.instrument_name) === "drumrack") {
+                        const kitCandidates = ["808 Core Kit", "909 Core Kit", "606 Core Kit", "Core Kit", "Kit"];
+                        for (const kit of kitCandidates) {
+                            loaded = await loadBrowserDeviceByCategories(kit, ["drums", "packs", "user_library"]);
+                            if (loaded) {
+                                loadedInstrumentName = kit;
+                                break;
+                            }
+                        }
+                    }
+                    if (!loaded) {
+                        // Search primary instrument/plugin categories FIRST before slower preset/user libraries
+                        loaded = await loadBrowserDeviceByCategories(params.instrument_name, ["instruments", "plugins", "drums"]);
+                    }
                     if (!loaded) {
                         loaded = await loadBrowserDeviceByCategories(params.instrument_name, ["sounds", "packs", "user_library", "collections"]);
                     }
@@ -830,7 +844,7 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                         console.log(`   🔄 [BUILD PART] '${params.instrument_name}' not found, falling back to '${params.fallback_instrument}'`);
                         loaded = await loadBrowserDeviceByCategories(params.fallback_instrument, ["instruments", "drums", "sounds"]);
                         if (loaded) loadedInstrumentName = params.fallback_instrument;
-                    } else if (loaded) {
+                    } else if (loaded && !loadedInstrumentName) {
                         loadedInstrumentName = params.instrument_name;
                     }
                     if (loaded) {

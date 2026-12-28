@@ -12,7 +12,7 @@ import re
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -47,13 +47,14 @@ def _candidate_local_sample_roots(custom_path: str = "") -> List[Path]:
     return roots
 
 
-def search_local_or_splice_cache(query: str, target_bpm: float = 120.0, custom_path: str = "") -> Optional[Path]:
+def search_local_or_splice_cache(query: str, target_bpm: float = 120.0, custom_path: str = "") -> Tuple[Optional[Path], float]:
     """
     Searches local Splice & Ableton sample directories by keywords and approximate BPM.
+    Returns (best_file, best_score).
     """
     roots = _candidate_local_sample_roots(custom_path)
     if not roots:
-        return None
+        return None, 0.0
 
     tokens = [t.lower() for t in re.split(r"[\s_\-,]+", query) if len(t) >= 2]
     if not tokens:
@@ -90,7 +91,7 @@ def search_local_or_splice_cache(query: str, target_bpm: float = 120.0, custom_p
             if scanned > 12000:
                 break
 
-    return best_file
+    return best_file, max(0.0, best_score)
 
 
 async def search_and_fetch_splice_mcp(
@@ -223,7 +224,19 @@ async def hunt_sample(
     """
     out_dir = _get_samples_output_dir()
 
-    # 1. Try Official Splice MCP if authenticated
+    # 1. Check downloaded local Splice / User Library cache first for strong matches (0 credits, instant)
+    loc_file, loc_score = search_local_or_splice_cache(query, target_bpm=bpm, custom_path=local_sample_path)
+    if loc_file and loc_file.exists() and (loc_score >= 4.0 or not splice_token):
+        dest = out_dir / f"local_{int(time.time())}_{loc_file.name}"
+        shutil.copy2(loc_file, dest)
+        return {
+            "status": "success",
+            "source": "local_splice_library",
+            "local_path": str(dest),
+            "public_url": f"/samples/{dest.name}",
+        }
+
+    # 2. If no strong local match (or user wants fresh undownloaded sounds), query Official Splice MCP
     if splice_token:
         sp_file = await search_and_fetch_splice_mcp(query, splice_token, bpm=bpm, key=key)
         if sp_file and sp_file.exists():
@@ -234,8 +247,7 @@ async def hunt_sample(
                 "public_url": f"/samples/{sp_file.name}",
             }
 
-    # 2. Try Local Splice / User Library cache
-    loc_file = search_local_or_splice_cache(query, target_bpm=bpm, custom_path=local_sample_path)
+    # 3. Fallback to any partial local match if Splice MCP didn't return anything
     if loc_file and loc_file.exists():
         dest = out_dir / f"local_{int(time.time())}_{loc_file.name}"
         shutil.copy2(loc_file, dest)

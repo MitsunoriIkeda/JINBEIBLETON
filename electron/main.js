@@ -1,4 +1,4 @@
-const { app, BrowserWindow, systemPreferences, session, ipcMain, protocol } = require('electron');
+const { app, BrowserWindow, systemPreferences, session, ipcMain, protocol, dialog } = require('electron');
 const path = require('path');
 const { spawn } = require('child_process');
 
@@ -134,6 +134,19 @@ function createWindow() {
     if (mainWindow) {
       mainWindow.setFullScreen(!mainWindow.isFullScreen());
     }
+  });
+
+  // IPC: Native Finder folder picker for ConfigModal (Splice / Sample folder)
+  ipcMain.handle('select-directory', async () => {
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openDirectory', 'createDirectory'],
+      title: 'Splice / サンプルフォルダを選択',
+    });
+    if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+      return null;
+    }
+    return result.filePaths[0];
   });
 
   // IPC: Support native drag & drop of generated audio/MIDI files
