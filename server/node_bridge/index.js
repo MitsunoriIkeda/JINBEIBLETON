@@ -120,6 +120,34 @@ async function loadBrowserDeviceByCategories(searchName, categories) {
     return false;
 }
 
+async function resolveArrangementPlacement(explicitStartBeat) {
+    let hasExistingArrangement = false;
+    try {
+        const allTracks = await ableton.song.get("tracks", false);
+        for (const t of allTracks) {
+            const arrClips = await t.get("arrangement_clips", false).catch(() => []);
+            if (Array.isArray(arrClips) && arrClips.length > 0) {
+                hasExistingArrangement = true;
+                break;
+            }
+        }
+    } catch (_) {}
+
+    let startBeat = 0;
+    if (explicitStartBeat !== undefined && explicitStartBeat !== null && !Number.isNaN(parseFloat(explicitStartBeat))) {
+        startBeat = Math.max(0, parseFloat(explicitStartBeat));
+    } else {
+        const loopOn = await ableton.song.get("loop").catch(() => false);
+        if (loopOn) {
+            startBeat = Math.max(0, parseFloat(await ableton.song.get("loop_start").catch(() => 0)));
+        } else {
+            const curBeat = parseFloat(await ableton.song.get("current_song_time").catch(() => 0));
+            startBeat = Math.max(0, Math.floor(curBeat / 4) * 4);
+        }
+    }
+    return { hasExistingArrangement, startBeat };
+}
+
 const normalizeText = (text) => (text || "").toLowerCase().replace(/[\s\-_]/g, "").trim();
 
 const checkIfAllTracks = (trackName) => {
@@ -760,8 +788,11 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 const reuseTrack = params.reuse_track !== false;
                 let targetTrack = null;
 
+                // Inspect existing tracks BEFORE creating our new track so we know if the open song uses Arrangement View
+                const placement = await resolveArrangementPlacement(params.arrange_start_beat);
+
                 if (reuseTrack) {
-                    const existingTracks = await ableton.song.get("tracks");
+                    const existingTracks = await ableton.song.get("tracks", false);
                     for (const t of existingTracks) {
                         const tName = await t.get("name");
                         if (normalizeText(tName) === normalizeText(trackName)) {
@@ -785,13 +816,16 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
 
                 await ableton.song.view.set("selected_track", targetTrack.raw.id);
 
-                // Load Instrument / Soft Synth / Preset if requested
-                const existingDevs = await targetTrack.get("devices");
+                // Load Instrument / Soft Synth / Preset if requested (always bypass ableton-js device cache!)
+                const existingDevs = await targetTrack.get("devices", false);
                 let loadedInstrumentName = existingDevs.length > 0 ? existingDevs[0].raw.name : null;
 
                 if (params.instrument_name && (!loadedInstrumentName || params.force_reload_instrument)) {
-                    const instCats = ["user_library", "instruments", "plugins", "drums", "sounds", "packs", "collections"];
-                    let loaded = await loadBrowserDeviceByCategories(params.instrument_name, instCats);
+                    // Search primary instrument/plugin categories FIRST before slower preset/user libraries
+                    let loaded = await loadBrowserDeviceByCategories(params.instrument_name, ["instruments", "plugins", "drums"]);
+                    if (!loaded) {
+                        loaded = await loadBrowserDeviceByCategories(params.instrument_name, ["sounds", "packs", "user_library", "collections"]);
+                    }
                     if (!loaded && params.fallback_instrument) {
                         console.log(`   🔄 [BUILD PART] '${params.instrument_name}' not found, falling back to '${params.fallback_instrument}'`);
                         loaded = await loadBrowserDeviceByCategories(params.fallback_instrument, ["instruments", "drums", "sounds"]);
@@ -806,7 +840,7 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
 
                 // Apply real-time synth parameters (zero-preset sound design!)
                 if (Array.isArray(params.device_parameters) && params.device_parameters.length > 0) {
-                    const updatedDevs = await targetTrack.get("devices");
+                    const updatedDevs = await targetTrack.get("devices", false);
                     const primarySynth = updatedDevs[0];
                     if (primarySynth) {
                         await applyDeviceParameters(primarySynth, params.device_parameters);
@@ -817,14 +851,14 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 if (Array.isArray(params.fx_chain)) {
                     for (const fx of params.fx_chain) {
                         if (!fx || !fx.name) continue;
-                        const currentDevs = await targetTrack.get("devices");
+                        const currentDevs = await targetTrack.get("devices", false);
                         const alreadyHas = currentDevs.some((d) => normalizeText(d.raw.name).includes(normalizeText(fx.name)));
                         if (!alreadyHas) {
                             const fxLoaded = await loadBrowserDeviceByCategories(fx.name, ["audio_effects", "plugins", "user_library"]);
                             if (fxLoaded) await new Promise((r) => setTimeout(r, 550));
                         }
                         if (Array.isArray(fx.parameters) && fx.parameters.length > 0) {
-                            const afterDevs = await targetTrack.get("devices");
+                            const afterDevs = await targetTrack.get("devices", false);
                             const fxDev = [...afterDevs].reverse().find((d) => normalizeText(d.raw.name).includes(normalizeText(fx.name)));
                             if (fxDev) await applyDeviceParameters(fxDev, fx.parameters);
                         }
@@ -840,14 +874,13 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                     } catch (_) {}
                 }
 
-                // Create or update MIDI clip in Session View slot
+                // Create or update MIDI clip in Session View slot (bypassing clip_slots & clip caches!)
                 const clipLengthBeats = Math.max(4, parseFloat(params.clip_length_beats || 32));
                 const normalizedNotes = normalizeMidiNotesForClip(params.notes || []);
-                let clipSlots = await targetTrack.get("clip_slots");
+                let clipSlots = await targetTrack.get("clip_slots", false);
                 let targetSlotIndex = params.scene_index !== undefined ? parseInt(params.scene_index, 10) : -1;
 
                 if (targetSlotIndex < 0) {
-                    // Find first empty slot, or slot 0 if overwrite_slot is true
                     if (params.overwrite_slot) {
                         targetSlotIndex = 0;
                     } else {
@@ -859,7 +892,7 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 // Ensure enough scenes exist
                 while (targetSlotIndex >= clipSlots.length) {
                     await ableton.song.createScene(-1);
-                    clipSlots = await targetTrack.get("clip_slots");
+                    clipSlots = await targetTrack.get("clip_slots", false);
                 }
 
                 const targetSlot = clipSlots[targetSlotIndex];
@@ -870,16 +903,16 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                     } catch (_) {}
                 }
 
-                // Re-fetch slot to avoid stale cache
-                clipSlots = await targetTrack.get("clip_slots");
+                // Re-fetch slot uncached
+                clipSlots = await targetTrack.get("clip_slots", false);
                 const freshSlot = clipSlots[targetSlotIndex];
                 if (!freshSlot.raw.has_clip) {
                     await freshSlot.createClip(clipLengthBeats);
                     await new Promise((r) => setTimeout(r, 150));
                 }
 
-                const refreshedSlots = await targetTrack.get("clip_slots");
-                const clip = await refreshedSlots[targetSlotIndex].get("clip");
+                const refreshedSlots = await targetTrack.get("clip_slots", false);
+                const clip = await refreshedSlots[targetSlotIndex].get("clip", false);
                 if (!clip) throw new Error("Failed to create or retrieve MIDI clip");
 
                 if (params.clip_name) {
@@ -889,15 +922,32 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                     await clip.setNotes(normalizedNotes);
                 }
 
-                // Select detail_clip so Ableton displays what was just written
-                await ableton.song.view.set("detail_clip", clip.raw.id).catch(() => {});
-
-                const shouldFire = params.fire_clip === true || (params.fire_if_playing !== false && (await ableton.song.get("is_playing")));
-                if (shouldFire) {
-                    await refreshedSlots[targetSlotIndex].fire().catch(() => {});
+                // Smart Arrangement vs Session placement:
+                // If the currently open song uses Arrangement View, place the clip directly onto the Arrangement timeline!
+                let placedInArrangement = false;
+                if (placement.hasExistingArrangement && params.place_in_arrangement !== false) {
+                    try {
+                        const arrClip = await targetTrack.duplicateClipToArrangement(clip, placement.startBeat);
+                        placedInArrangement = true;
+                        await ableton.song.set("back_to_arranger", false).catch(() => {});
+                        if (arrClip && arrClip.raw && arrClip.raw.id) {
+                            await ableton.song.view.set("detail_clip", arrClip.raw.id).catch(() => {});
+                        }
+                        console.log(`   📐 [ARRANGEMENT] Placed '${trackName}' at beat ${placement.startBeat}`);
+                    } catch (arrErr) {
+                        console.log(`   ⚠️ [ARRANGEMENT] Fallback to Session slot: ${arrErr.message}`);
+                    }
                 }
 
-                console.log(`   ✅ [BUILD PART] '${trackName}' (${loadedInstrumentName || "MIDI"}) -> ${normalizedNotes.length} notes (${clipLengthBeats} beats)`);
+                if (!placedInArrangement) {
+                    await ableton.song.view.set("detail_clip", clip.raw.id).catch(() => {});
+                    const shouldFire = params.fire_clip === true || (params.fire_if_playing !== false && (await ableton.song.get("is_playing")));
+                    if (shouldFire) {
+                        await refreshedSlots[targetSlotIndex].fire().catch(() => {});
+                    }
+                }
+
+                console.log(`   ✅ [BUILD PART] '${trackName}' (${loadedInstrumentName || "MIDI"}) -> ${normalizedNotes.length} notes (${clipLengthBeats} beats, arrangement=${placedInArrangement})`);
                 return res.json({
                     status: "success",
                     data: {
@@ -905,6 +955,8 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                         instrument: loadedInstrumentName,
                         notes_written: normalizedNotes.length,
                         scene_index: targetSlotIndex,
+                        placed_in_arrangement: placedInArrangement,
+                        arrange_start_beat: placement.startBeat,
                     },
                 });
             }
@@ -913,18 +965,18 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 await ableton.song.view.set("selected_track", sTrack.raw.id);
                 let swapped = false;
                 if (params.sound_query) {
-                    swapped = await loadBrowserDeviceByCategories(params.sound_query, ["user_library", "drums", "samples", "sounds", "packs"]);
+                    swapped = await loadBrowserDeviceByCategories(params.sound_query, ["drums", "sounds", "packs", "user_library", "samples"]);
                     if (swapped) await new Promise((r) => setTimeout(r, 700));
                 }
                 // Apply punch / weight / tone shaping FX if requested (e.g. "もっと重いスネアにして")
                 if (params.enhance_weight) {
-                    const devs = await sTrack.get("devices");
+                    const devs = await sTrack.get("devices", false);
                     let drumBuss = devs.find((d) => normalizeText(d.raw.name).includes("drumbuss"));
                     if (!drumBuss) {
                         const loaded = await loadBrowserDeviceByCategories("Drum Buss", ["audio_effects"]);
                         if (loaded) {
                             await new Promise((r) => setTimeout(r, 550));
-                            const afterDevs = await sTrack.get("devices");
+                            const afterDevs = await sTrack.get("devices", false);
                             drumBuss = afterDevs.find((d) => normalizeText(d.raw.name).includes("drumbuss"));
                         }
                     }
@@ -945,6 +997,8 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 if (!srcFile || !fs.existsSync(srcFile)) {
                     throw new Error(`Sample file not found: ${srcFile}`);
                 }
+                const placement = await resolveArrangementPlacement(params.arrange_start_beat);
+
                 // Copy into ~/Music/Ableton/User Library/JINBEIBLETON_Samples so Ableton Browser can index it
                 const userLibDir = path.join(os.homedir(), "Music", "Ableton", "User Library", "JINBEIBLETON_Samples");
                 fs.mkdirSync(userLibDir, { recursive: true });
@@ -961,16 +1015,29 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 }
                 await ableton.song.view.set("selected_track", aTrack.raw.id);
 
-                // Give Ableton Browser a moment to notice the new file in User Library, then attempt load
-                await new Promise((r) => setTimeout(r, 600));
-                const stemName = path.parse(baseName).name;
-                const loadedInBrowser = await loadBrowserDeviceByCategories(stemName, ["user_library", "user_folders", "samples"]);
+                let placedInArrangement = false;
+                if (placement.hasExistingArrangement) {
+                    try {
+                        await aTrack.createAudioClip(destPath, placement.startBeat);
+                        placedInArrangement = true;
+                        await ableton.song.set("back_to_arranger", false).catch(() => {});
+                    } catch (_) {}
+                }
+
+                let loadedInBrowser = false;
+                if (!placedInArrangement) {
+                    await new Promise((r) => setTimeout(r, 600));
+                    const stemName = path.parse(baseName).name;
+                    loadedInBrowser = await loadBrowserDeviceByCategories(stemName, ["user_library", "user_folders", "samples"]);
+                }
                 return res.json({
                     status: "success",
                     data: {
                         track_name: trackName,
                         staged_path: destPath,
                         loaded_via_browser: loadedInBrowser,
+                        placed_in_arrangement: placedInArrangement,
+                        arrange_start_beat: placement.startBeat,
                     },
                 });
             }

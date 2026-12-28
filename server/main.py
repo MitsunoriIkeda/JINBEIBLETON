@@ -1417,7 +1417,11 @@ async def process_voice_command(command: VoiceCommand):
         ):
             if is_team_composition_intent(command.text) or command.mode == "team":
                 # Check if this is actually a simple single transport/mixer command vs team composition
-                simple_ctrl_kws = ["再生", "停止", "止めて", "ミュート", "ソロ", "録音", "ループ", "マーカー", "小節から", "db", "ローカット"]
+                simple_ctrl_kws = [
+                    "再生", "停止", "止めて", "ミュート", "ソロ", "録音", "ループ", "マーカー",
+                    "小節から", "db", "ローカット", "いつもの", "ミックスして", "バランスとって",
+                    "立ち上げて", "コンプレッサー", "リバーブ", "イコライザ", "ディレイ",
+                ]
                 is_pure_simple_ctrl = any(k in text_lower for k in simple_ctrl_kws) and not is_team_composition_intent(command.text)
                 if not is_pure_simple_ctrl:
                     async def _ws_broadcast_dict(payload: dict):

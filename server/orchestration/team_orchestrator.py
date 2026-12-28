@@ -47,6 +47,39 @@ PROVIDER_LABELS = {
     "local_ollama": "Local AI",
 }
 
+# Serialize local Ollama calls so concurrent parts don't queue behind OLLAMA_NUM_PARALLEL=1 and hit httpx ReadTimeout
+_local_llm_semaphore = asyncio.Semaphore(1)
+
+
+def format_exc(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    name = type(exc).__name__
+    if not msg:
+        if "Timeout" in name:
+            return f"{name} (ローカルAIまたは通信の応答タイムアウト)"
+        return name
+    return msg if name in msg else f"{name}: {msg}"
+
+
+def _is_quota_or_auth_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return any(
+        kw in low
+        for kw in (
+            "401",
+            "402",
+            "403",
+            "429",
+            "prepayment credits",
+            "credit_balance_exhausted",
+            "no credits remaining",
+            "insufficient_quota",
+            "resource_exhausted",
+            "invalid_api_key",
+            "api key not valid",
+        )
+    )
+
 SCALE_INTERVALS = {
     "Major": [0, 2, 4, 5, 7, 9, 11],
     "Minor": [0, 2, 3, 5, 7, 8, 10],
@@ -90,11 +123,35 @@ async def check_local_ai_online(provider: str, base_url: str) -> bool:
         async with httpx.AsyncClient(timeout=1.5) as client:
             if provider == "ollama":
                 r = await client.get(f"{url}/api/tags")
+                if r.status_code == 200:
+                    return True
+            else:
+                r = await client.get(f"{url}/v1/models")
                 return r.status_code == 200
-            r = await client.get(f"{url}/v1/models")
-            return r.status_code == 200
     except Exception:
-        return False
+        pass
+
+    # If Ollama is installed locally on macOS but not yet running, gently wake `ollama serve`
+    if provider == "ollama" and ("localhost:11434" in url or "127.0.0.1:11434" in url):
+        for bin_cand in ("/usr/local/bin/ollama", "/opt/homebrew/bin/ollama"):
+            if os.path.exists(bin_cand):
+                try:
+                    import subprocess
+                    subprocess.Popen(
+                        [bin_cand, "serve"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    await asyncio.sleep(1.5)
+                    async with httpx.AsyncClient(timeout=1.5) as client:
+                        r = await client.get(f"{url}/api/tags")
+                        if r.status_code == 200:
+                            models = (r.json().get("models") or [])
+                            return len(models) > 0
+                except Exception:
+                    pass
+                break
+    return False
 
 
 def get_installed_synths_context() -> Tuple[List[str], str]:
@@ -167,6 +224,7 @@ async def call_llm_provider(
         async def _call_openai_once(client: httpx.AsyncClient, mdl: str) -> Tuple[int, str]:
             prefer_responses = any(k in mdl.lower() for k in ("astra", "gpt-6", "gpt-5", "o3", "o4"))
 
+            # Parse OpenAI /v1/responses safely (reasoning items can have content=null)
             async def _via_responses() -> Tuple[int, str]:
                 r = await client.post(
                     "https://api.openai.com/v1/responses",
@@ -180,11 +238,13 @@ async def call_llm_provider(
                 if r.status_code == 200:
                     d = r.json()
                     if d.get("output_text"):
-                        return 200, d["output_text"].strip()
-                    for item in d.get("output", []):
-                        for c in item.get("content", []):
-                            if c.get("text"):
-                                return 200, c["text"].strip()
+                        return 200, str(d["output_text"]).strip()
+                    for item in (d.get("output") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        for c in (item.get("content") or []):
+                            if isinstance(c, dict) and c.get("text"):
+                                return 200, str(c["text"]).strip()
                 return r.status_code, r.text
 
             async def _via_chat() -> Tuple[int, str]:
@@ -311,35 +371,52 @@ async def call_llm_provider(
         loc_provider = local_cfg.get("provider", "ollama")
         base_url = (local_cfg.get("base_url") or "http://localhost:11434").rstrip("/")
         target_model = (model_name or local_cfg.get("model") or "gemma4:latest").strip()
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            if loc_provider == "ollama":
-                resp = await client.post(
-                    f"{base_url}/api/chat",
-                    json={
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        async with _local_llm_semaphore:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
+                if loc_provider == "ollama":
+                    # Disable slow hidden reasoning ('think': False) and enforce JSON output for fast structured MIDI generation
+                    payload: Dict[str, Any] = {
                         "model": target_model,
                         "stream": False,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                    },
-                )
-                if resp.status_code == 200:
-                    return resp.json()["message"]["content"].strip()
-            else:
-                resp = await client.post(
-                    f"{base_url}/v1/chat/completions",
-                    json={
-                        "model": target_model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                    },
-                )
-                if resp.status_code == 200:
-                    return resp.json()["choices"][0]["message"]["content"].strip()
-            raise RuntimeError(f"Local AI Error ({resp.status_code})")
+                        "format": "json",
+                        "think": False,
+                        "options": {
+                            "num_predict": max_tokens,
+                            "temperature": 0.4,
+                        },
+                        "messages": messages,
+                    }
+                    resp = await client.post(f"{base_url}/api/chat", json=payload)
+                    if resp.status_code == 400:
+                        # Fallback for older Ollama versions / non-thinking models that reject 'think'
+                        payload.pop("think", None)
+                        resp = await client.post(f"{base_url}/api/chat", json=payload)
+                    if resp.status_code == 400:
+                        payload.pop("format", None)
+                        resp = await client.post(f"{base_url}/api/chat", json=payload)
+                    if resp.status_code == 200:
+                        msg_obj = resp.json().get("message") or {}
+                        txt = (msg_obj.get("content") or "").strip()
+                        if not txt and msg_obj.get("thinking"):
+                            txt = str(msg_obj.get("thinking")).strip()
+                        return txt
+                else:
+                    resp = await client.post(
+                        f"{base_url}/v1/chat/completions",
+                        json={
+                            "model": target_model,
+                            "max_tokens": max_tokens,
+                            "temperature": 0.4,
+                            "messages": messages,
+                        },
+                    )
+                    if resp.status_code == 200:
+                        return resp.json()["choices"][0]["message"]["content"].strip()
+                raise RuntimeError(f"Local AI Error ({resp.status_code}): {resp.text[:160]}")
 
     raise RuntimeError(f"Unsupported provider: {provider}")
 
@@ -450,12 +527,15 @@ async def resolve_active_team(
 def is_team_composition_intent(text: str) -> bool:
     t = (text or "").lower()
     team_keywords = [
+        "アレンジ", "arrange", "バラード", "ロック", "ジャズ", "ポップス", "アンビエント",
+        "r&b", "edm", "伴奏", "バッキング", "アルペジオ", "パッド", "ブラス",
         "ビート", "曲を作", "1曲", "一曲", "打ち込", "リフ", "リーズベース", "reese",
         "ストリングス", "劇伴", "オーケストラ", "アーティキュレーション", "strings",
         "chill", "hiphop", "hip hop", "ヒップホップ", "dnb", "ドラムンベース", "テクノ",
-        "ハウス", "コード進行と", "ベースと", "ドラムと", "シンセで", "serum", "wavetable",
+        "ハウス", "コード進行と", "ベースと", "ドラムと", "シンセで", "ピアノで", "serum", "wavetable",
         "drift", "operator", "もっと重い", "音色に変えて", "スネアの音", "キックの音",
         "無音部分", "無音カット", "無音を削除", "splice", "スプライス", "組んで",
+        "トラックを足して", "パートを追加", "重ねて",
     ]
     return any(kw in t for kw in team_keywords)
 
@@ -653,21 +733,35 @@ async def run_team_session(
         "]}"
     )
 
-    try:
-        plan_raw = await call_llm_provider(
-            lead_agent["provider"],
-            lead_agent["model"],
-            planner_sys,
-            f"USER REQUEST: {prompt_text}",
-            keys,
-            local_cfg,
-            max_tokens=900,
-        )
-        plan = extract_json_object(plan_raw)
-    except Exception as plan_err:
-        print(f"⚠️ [TEAM PLANNER] Fallback blueprint triggered: {plan_err}")
+    dead_providers: set = set()
+    plan = None
+    planner_candidates = [lead_agent] + [a for cid, a in active_team.items() if cid != lead_car_id]
+    for p_cand in planner_candidates:
+        if p_cand["provider"] in dead_providers:
+            continue
+        try:
+            plan_raw = await call_llm_provider(
+                p_cand["provider"],
+                p_cand["model"],
+                planner_sys,
+                f"USER REQUEST: {prompt_text}",
+                keys,
+                local_cfg,
+                max_tokens=900,
+            )
+            plan = extract_json_object(plan_raw)
+            break
+        except Exception as plan_err:
+            err_str = format_exc(plan_err)
+            print(f"⚠️ [TEAM PLANNER] {p_cand['provider']} failed: {err_str}")
+            if _is_quota_or_auth_error(err_str):
+                dead_providers.add(p_cand["provider"])
+            continue
+
+    if not isinstance(plan, dict) or not plan.get("parts"):
+        print("⚠️ [TEAM PLANNER] Using deterministic fallback blueprint.")
         is_dnb = any(k in t_low for k in ["ドラムンベース", "dnb", "リーズ", "reese"])
-        is_chill = any(k in t_low for k in ["chill", "hiphop", "ヒップホップ", "lo-fi", "lofi"])
+        is_chill = any(k in t_low for k in ["chill", "hiphop", "ヒップホップ", "lo-fi", "lofi", "バラード"])
         is_score = any(k in t_low for k in ["劇伴", "ドラマ", "ストリングス", "strings", "オーケストラ"])
         plan = {
             "bpm": locked_bpm,
@@ -799,52 +893,73 @@ async def run_team_session(
         )
         part_user = f"Track: {part.get('track_name')} | Instrument: {part.get('instrument')} | Brief: {part.get('brief')} | Request: {prompt_text}"
 
-        try:
-            raw = await call_llm_provider(
-                agent["provider"],
-                agent["model"],
-                part_sys,
-                part_user,
-                keys,
-                local_cfg,
-                max_tokens=1600,
+        last_exc: Optional[Exception] = None
+        parsed = None
+        raw_candidates = [agent] + [a for cid_other, a in active_team.items() if cid_other != car_id]
+        ordered_candidates = [c for c in raw_candidates if c["provider"] not in dead_providers] or raw_candidates
+        for attempt_idx, cand in enumerate(ordered_candidates):
+            if cand["provider"] in dead_providers and len(ordered_candidates) > 1:
+                continue
+            try:
+                if attempt_idx > 0:
+                    print(f"🔄 [TEAM FAILOVER] {car_id} retrying with teammate {cand['car_id']} ({cand['provider']})")
+                raw = await call_llm_provider(
+                    cand["provider"],
+                    cand["model"],
+                    part_sys,
+                    part_user,
+                    keys,
+                    local_cfg,
+                    max_tokens=1600,
+                )
+                parsed = extract_json_object(raw)
+                last_exc = None
+                break
+            except Exception as exc:
+                err_txt = format_exc(exc)
+                print(f"⚠️ [TEAM PART ATTEMPT] {cand['provider']} ({cand['model']}) failed: {err_txt}")
+                if _is_quota_or_auth_error(err_txt):
+                    dead_providers.add(cand["provider"])
+                last_exc = exc
+                continue
+        if last_exc is not None:
+            raise last_exc
+
+        if isinstance(parsed, dict):
+            raw_notes = (
+                parsed.get("notes")
+                or parsed.get("midi_notes")
+                or parsed.get("midi")
+                or parsed.get("pattern")
+                or parsed.get("events")
             )
-            parsed = extract_json_object(raw)
-        except Exception as primary_err:
-            # Cross-car failover: if this car's provider failed and another active car exists, let a teammate cover it!
-            other_agents = [a for cid_other, a in active_team.items() if cid_other != car_id]
-            if not other_agents:
-                raise primary_err
-            backup = other_agents[0]
-            print(f"🔄 [TEAM FAILOVER] {car_id} failed ({primary_err}); teammate {backup['car_id']} ({backup['provider']}) covering!")
-            raw = await call_llm_provider(
-                backup["provider"],
-                backup["model"],
-                part_sys,
-                part_user,
-                keys,
-                local_cfg,
-                max_tokens=1600,
-            )
-            parsed = extract_json_object(raw)
-        raw_notes = parsed.get("notes") if isinstance(parsed, dict) else parsed
+            if raw_notes is None:
+                for val in parsed.values():
+                    if isinstance(val, list):
+                        raw_notes = val
+                        break
+        else:
+            raw_notes = parsed
 
         cleaned_notes: List[Dict[str, Any]] = []
         vel_scale = habit_vel / 90.0
         for item in (raw_notes or []):
-            if isinstance(item, list) and len(item) >= 3:
-                p_val = int(item[0])
-                t_val = float(item[1])
-                d_val = float(item[2])
-                v_val = int(item[3]) if len(item) > 3 else 90
-                art_val = ""
-            elif isinstance(item, dict):
-                p_val = int(item.get("pitch", 60))
-                t_val = float(item.get("time", item.get("start_time", item.get("start", 0.0))))
-                d_val = float(item.get("duration", 0.5))
-                v_val = int(item.get("velocity", 90))
-                art_val = str(item.get("articulation", ""))
-            else:
+            try:
+                if isinstance(item, list) and len(item) >= 3:
+                    p_val = int(round(float(item[0])))
+                    t_val = float(item[1])
+                    d_val = float(item[2])
+                    v_val = int(round(float(item[3]))) if len(item) > 3 else 90
+                    art_val = ""
+                elif isinstance(item, dict):
+                    p_val = int(round(float(item.get("pitch", item.get("note", 60)))))
+                    t_val = float(item.get("time", item.get("start_time", item.get("start", 0.0))))
+                    d_val = float(item.get("duration", item.get("dur", 0.5)))
+                    v_val = int(round(float(item.get("velocity", item.get("vel", 90)))))
+                    art_val = str(item.get("articulation", ""))
+                else:
+                    continue
+            except (ValueError, TypeError):
                 continue
 
             if t_val < 0 or t_val >= clip_beats:
@@ -864,6 +979,11 @@ async def run_team_session(
             if art_val:
                 note_dict["articulation"] = art_val
             cleaned_notes.append(note_dict)
+
+        await broadcast_fn({
+            "type": "DOG_ADVICE",
+            "advice": f"✨ {car_jp}が『{part.get('track_name')}』のフレーズ（{len(cleaned_notes)}音）を完成させたワン！いい感じだワン！🐾",
+        })
 
         return {
             "car_id": car_id,
@@ -904,8 +1024,9 @@ async def run_team_session(
     executed_summaries: List[str] = []
     part_errors: List[str] = []
     remaining_cars = list(working_cars)
+    shared_arrange_beat: Optional[float] = None
 
-    async with httpx.AsyncClient(timeout=40.0) as bridge:
+    async with httpx.AsyncClient(timeout=45.0) as bridge:
         # Pre-flight check: verify Node Bridge & AbletonJS connection
         try:
             sync_chk = await bridge.get("http://localhost:8005/api/v1/ableton/sync", timeout=4.0)
@@ -913,7 +1034,7 @@ async def run_team_session(
             if sync_json.get("status") != "success":
                 part_errors.append(f"AbletonJS未接続: {sync_json.get('msg', 'Unknown')}")
         except Exception as br_err:
-            part_errors.append(f"Bridge(8005)接続不可: {br_err}")
+            part_errors.append(f"Bridge(8005)接続不可: {format_exc(br_err)}")
 
         # Only change Ableton BPM if user explicitly asked for a numeric BPM change!
         if not part_errors and allow_bpm_change and abs(target_bpm - current_bpm) >= 0.5:
@@ -925,8 +1046,9 @@ async def run_team_session(
 
         for res in composed_results:
             if isinstance(res, Exception):
-                print(f"⚠️ [TEAM PART ERROR] {res}")
-                part_errors.append(f"AI生成エラー: {str(res)[:100]}")
+                err_detail = format_exc(res)
+                print(f"⚠️ [TEAM PART ERROR] {err_detail}")
+                part_errors.append(f"AI生成エラー: {err_detail[:120]}")
                 continue
 
             cid = res["car_id"]
@@ -937,19 +1059,22 @@ async def run_team_session(
             if "sample_result" in res:
                 s_res = res["sample_result"]
                 if s_res.get("status") == "success":
+                    imp_params: Dict[str, Any] = {
+                        "file_path": s_res["local_path"],
+                        "track_name": part.get("track_name", "Splice Loop"),
+                        "color_index": 60,
+                    }
+                    if shared_arrange_beat is not None:
+                        imp_params["arrange_start_beat"] = shared_arrange_beat
                     b_imp = await bridge.post(
                         "http://localhost:8005/api/v1/ableton/execute",
-                        json={
-                            "action": "import_audio_loop",
-                            "params": {
-                                "file_path": s_res["local_path"],
-                                "track_name": part.get("track_name", "Splice Loop"),
-                                "color_index": 60,
-                            },
-                        },
+                        json={"action": "import_audio_loop", "params": imp_params},
                     )
                     imp_json = b_imp.json()
                     if imp_json.get("status") == "success":
+                        imp_data = imp_json.get("data") or {}
+                        if shared_arrange_beat is None and isinstance(imp_data.get("arrange_start_beat"), (int, float)):
+                            shared_arrange_beat = float(imp_data["arrange_start_beat"])
                         executed_summaries.append(f"{part.get('track_name')} ({s_res['source']})")
                     else:
                         part_errors.append(f"サンプル読込失敗: {imp_json.get('msg', 'Unknown')}")
@@ -971,6 +1096,9 @@ async def run_team_session(
             notes = res.get("notes") or []
             if not notes:
                 part_errors.append(f"{car_jp}: MIDIノートが0件でした")
+                if cid in remaining_cars:
+                    remaining_cars.remove(cid)
+                    await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": list(remaining_cars)})
                 continue
 
             inst_name = part.get("instrument") or "Wavetable"
@@ -1005,33 +1133,37 @@ async def run_team_session(
             })
 
             try:
+                build_params: Dict[str, Any] = {
+                    "track_name": part.get("track_name", "AI Track"),
+                    "instrument_name": inst_name,
+                    "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
+                    "color_index": recipe.get("color_index", 11),
+                    "volume_db": recipe.get("volume_db", -6.5),
+                    "device_parameters": dev_params,
+                    "fx_chain": recipe.get("fx_chain", []),
+                    "clip_name": f"{part.get('track_name', 'Part')} ({target_key})",
+                    "clip_length_beats": clip_beats,
+                    "notes": notes,
+                    "fire_clip": True,
+                }
+                if shared_arrange_beat is not None:
+                    build_params["arrange_start_beat"] = shared_arrange_beat
+
                 b_resp = await bridge.post(
                     "http://localhost:8005/api/v1/ableton/execute",
-                    json={
-                        "action": "build_midi_part",
-                        "params": {
-                            "track_name": part.get("track_name", "AI Track"),
-                            "instrument_name": inst_name,
-                            "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
-                            "color_index": recipe.get("color_index", 11),
-                            "volume_db": recipe.get("volume_db", -6.5),
-                            "device_parameters": dev_params,
-                            "fx_chain": recipe.get("fx_chain", []),
-                            "clip_name": f"{part.get('track_name', 'Part')} ({target_key})",
-                            "clip_length_beats": clip_beats,
-                            "notes": notes,
-                            "fire_clip": True,
-                        },
-                    },
+                    json={"action": "build_midi_part", "params": build_params},
                 )
                 b_json = b_resp.json()
                 if b_json.get("status") == "success":
-                    used_inst = (b_json.get("data") or {}).get("instrument") or inst_name
+                    b_data = b_json.get("data") or {}
+                    if shared_arrange_beat is None and isinstance(b_data.get("arrange_start_beat"), (int, float)):
+                        shared_arrange_beat = float(b_data["arrange_start_beat"])
+                    used_inst = b_data.get("instrument") or inst_name
                     executed_summaries.append(f"『{part.get('track_name')}』({used_inst}: {len(notes)}音)")
                 else:
                     part_errors.append(f"{part.get('track_name')}: {b_json.get('msg', 'Bridge error')}")
             except Exception as w_err:
-                part_errors.append(f"{part.get('track_name')}: {str(w_err)[:90]}")
+                part_errors.append(f"{part.get('track_name')}: {format_exc(w_err)[:100]}")
 
             if cid in remaining_cars:
                 remaining_cars.remove(cid)
@@ -1050,8 +1182,22 @@ async def run_team_session(
         await broadcast_fn({"type": "SUCCESS", "msg": "TEAM COMPOSITION COMPLETE!"})
         return {"status": "success", "results": [{"action": "team_compose", "tracks": executed_summaries}]}
     else:
-        detail = f"（詳細: {part_errors[0]}）" if part_errors else ""
-        err_msg = f"うぅ…Abletonへの書き込みがうまくいかなかったワン。Abletonが起動していてRemote Script（AbletonJS）が繋がっているか確認してほしいワン！{detail}"
-        await broadcast_fn({"type": "DOG_ADVICE", "advice": err_msg})
-        await broadcast_fn({"type": "ERROR", "msg": part_errors[0] if part_errors else "ABLETON WRITE FAILED"})
+        joined_errs = " / ".join(part_errors)
+        is_credit_err = any(
+            kw in joined_errs.lower()
+            for kw in ["402", "prepayment credits", "credit_balance_exhausted", "no credits remaining", "insufficient_quota", "resource_exhausted"]
+        )
+        if is_credit_err:
+            err_msg = (
+                "Abletonとの接続はバッチリOKなんだけど、入力されているクラウドAIのAPIキーが『クレジット残高切れ（0円）』になってるワン！💸\n"
+                "・Gemini API (Google AI Studio) または OpenAI Platform API のプリペイド残高をチャージするか、\n"
+                "・無料のローカルAI（Ollamaアプリ）を起動すれば0円で動かせるワン！"
+            )
+            await broadcast_fn({"type": "DOG_ADVICE", "advice": err_msg})
+            await broadcast_fn({"type": "ERROR", "msg": "API CREDITS DEPLETED (CHECK BILLING OR USE OLLAMA)"})
+        else:
+            detail = f"（詳細: {part_errors[0]}）" if part_errors else ""
+            err_msg = f"うぅ…Abletonへの書き込みがうまくいかなかったワン。Abletonが起動していてRemote Script（AbletonJS）が繋がっているか確認してほしいワン！{detail}"
+            await broadcast_fn({"type": "DOG_ADVICE", "advice": err_msg})
+            await broadcast_fn({"type": "ERROR", "msg": part_errors[0] if part_errors else "ABLETON WRITE FAILED"})
         return {"status": "error", "msg": err_msg}
