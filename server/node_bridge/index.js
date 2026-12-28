@@ -438,6 +438,21 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 const rec = await ableton.song.get("record_mode");
                 await ableton.song.set("record_mode", !rec);
                 break;
+            case "get_cue_points": {
+                const cues = await ableton.song.get("cue_points", false);
+                const cueList = [];
+                for (const cue of cues) {
+                    const name = await cue.get("name").catch(() => "");
+                    const time = parseFloat(await cue.get("time").catch(() => 0));
+                    cueList.push({ name: String(name || ""), time });
+                }
+                cueList.sort((a, b) => a.time - b.time);
+                for (let i = 0; i < cueList.length; i++) {
+                    const next = cueList[i + 1];
+                    cueList[i].duration_beats = next ? Math.max(4, next.time - cueList[i].time) : null;
+                }
+                return res.json({ status: "success", data: cueList });
+            }
             case "set_marker": {
                 const time = parseFloat(params.time || 0);
                 const name = params.name || "Marker";

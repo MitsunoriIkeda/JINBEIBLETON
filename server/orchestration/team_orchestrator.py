@@ -13,6 +13,7 @@ import json
 import os
 import random
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
 
@@ -573,6 +574,51 @@ async def resolve_active_team(
     return active
 
 
+def _normalize_marker_token(s: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", s or "").lower()
+    return re.sub(r"[\s\-_]+", "", nfkc)
+
+
+def find_matching_marker_in_prompt(prompt_text: str, cues: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """
+    Matches an Ableton Cue Point / Marker name mentioned in the user's prompt
+    (handling full-width Japanese characters like '１Ａ' -> '1a' and common section aliases).
+    """
+    if not cues or not prompt_text:
+        return None
+
+    norm_prompt = _normalize_marker_token(prompt_text)
+    alias_map = {
+        "サビ": ["サビ", "さび", "chorus", "hook"],
+        "aメロ": ["aメロ", "1a", "2a", "verse"],
+        "bメロ": ["bメロ", "1b", "2b", "prechorus", "pre"],
+        "cメロ": ["cメロ", "大サビ", "bridge"],
+        "イントロ": ["イントロ", "intro", "頭"],
+        "アウトロ": ["アウトロ", "outro", "エンディング", "ending"],
+        "ドロップ": ["ドロップ", "drop", "1stdrop", "2nddrop"],
+    }
+
+    # Sort cues longest-name-first so '1Aダッシュ' matches before '1A'
+    sorted_cues = sorted(
+        [c for c in cues if str(c.get("name") or "").strip()],
+        key=lambda c: len(_normalize_marker_token(str(c.get("name") or ""))),
+        reverse=True,
+    )
+    for cue in sorted_cues:
+        c_norm = _normalize_marker_token(str(cue.get("name") or ""))
+        if c_norm and c_norm in norm_prompt:
+            return cue
+
+    # Alias fallback (e.g. user says "サビ" and marker is "Chorus")
+    for jp_key, group in alias_map.items():
+        if jp_key in norm_prompt:
+            for cue in sorted_cues:
+                c_norm = _normalize_marker_token(str(cue.get("name") or ""))
+                if any(tok in c_norm or c_norm in tok for tok in group):
+                    return cue
+    return None
+
+
 def is_team_composition_intent(text: str) -> bool:
     t = (text or "").lower()
     team_keywords = [
@@ -728,14 +774,44 @@ async def run_team_session(
     installed_synths, synths_line = get_installed_synths_context()
     habit_prompt = get_compact_habit_prompt()
 
+    # Fetch Ableton Cue Points (Markers) so commands like "1Aの部分アレンジして" target the exact marker beat!
+    cue_points: List[Dict[str, Any]] = []
+    matched_marker: Optional[Dict[str, Any]] = None
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as cue_cli:
+            cue_resp = await cue_cli.post(
+                "http://localhost:8005/api/v1/ableton/execute",
+                json={"action": "get_cue_points"},
+            )
+            c_json = cue_resp.json()
+            if c_json.get("status") == "success" and isinstance(c_json.get("data"), list):
+                cue_points = c_json["data"]
+                matched_marker = find_matching_marker_in_prompt(prompt_text, cue_points)
+    except Exception as cue_err:
+        print(f"⚠️ [MARKERS] Could not fetch cue points: {cue_err}")
+
+    marker_context_line = ""
+    if matched_marker:
+        m_beat = float(matched_marker.get("time") or 0.0)
+        m_bar = int(round(m_beat / 4.0)) + 1
+        marker_context_line = f"Target Marker: '{matched_marker.get('name')}' at beat {m_beat} (Bar {m_bar}).\n"
+    elif cue_points:
+        cue_summary = ", ".join(f"{c.get('name')}@{int(round(float(c.get('time', 0))/4))+1}小節" for c in cue_points[:12])
+        marker_context_line = f"Song Markers: {cue_summary}.\n"
+
     team_desc = ", ".join(
         f"{CAR_DISPLAY_NAMES.get(cid, cid)}({PROVIDER_LABELS.get(c['provider'], c['provider'])}:{c['model']})"
         for cid, c in active_team.items()
     )
     await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": [lead_car_id]})
+    marker_notice = (
+        f"\n📍 マーカー『{matched_marker.get('name')}』（{int(round(float(matched_marker.get('time', 0))/4))+1}小節目〜）の位置に合わせて配置するワン！"
+        if matched_marker
+        else ""
+    )
     await broadcast_fn({
         "type": "DOG_ADVICE",
-        "advice": f"よし、チーム出動だワン！参加メンバー: {team_desc}！まずは設計図を組むワン！がんばれ〜！🐾",
+        "advice": f"よし、チーム出動だワン！参加メンバー: {team_desc}！{marker_notice}\nまずは設計図を組むワン！がんばれ〜！🐾",
     })
     await broadcast_fn({"type": "STATUS", "msg": ">>> 🐶 JINBEI & TEAM: DESIGNING SONG BLUEPRINT..."})
 
@@ -761,6 +837,7 @@ async def run_team_session(
         "You are Jinbei's Chief Music Architect for Ableton Live. "
         "Design a cohesive, concise JSON track plan for the user's request.\n"
         f"Current Ableton State: BPM={locked_bpm}, Key={current_key}.\n"
+        f"{marker_context_line}"
         f"{synths_line}\n"
         f"{habit_prompt}\n"
         "RULES:\n"
@@ -833,7 +910,11 @@ async def run_team_session(
     # Strictly preserve current Ableton BPM unless user explicitly asked for a new numeric BPM!
     target_bpm = locked_bpm if not allow_bpm_change else float(plan.get("bpm") or locked_bpm)
     target_key = str(plan.get("key") or current_key or "C Minor")
-    bars = max(4, min(16, int(plan.get("bars") or 8)))
+    if matched_marker and isinstance(matched_marker.get("duration_beats"), (int, float)):
+        marker_bars = max(4, min(16, int(round(float(matched_marker["duration_beats"]) / 4.0))))
+        bars = marker_bars
+    else:
+        bars = max(4, min(16, int(plan.get("bars") or 8)))
     clip_beats = float(bars * 4)
     chord_summary = str(plan.get("chord_summary") or "")
     parts: List[Dict[str, Any]] = plan.get("parts") or []
@@ -1073,7 +1154,9 @@ async def run_team_session(
     executed_summaries: List[str] = []
     part_errors: List[str] = []
     remaining_cars = list(working_cars)
-    shared_arrange_beat: Optional[float] = None
+    shared_arrange_beat: Optional[float] = (
+        float(matched_marker.get("time")) if matched_marker and matched_marker.get("time") is not None else None
+    )
 
     async with httpx.AsyncClient(timeout=45.0) as bridge:
         # Pre-flight check: verify Node Bridge & AbletonJS connection
