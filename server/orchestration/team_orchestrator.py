@@ -813,11 +813,21 @@ async def run_team_session(
 
     # Step 3: Sequential Ableton Execution via Bridge (Safe & Ordered!)
     executed_summaries: List[str] = []
+    part_errors: List[str] = []
     remaining_cars = list(working_cars)
 
     async with httpx.AsyncClient(timeout=40.0) as bridge:
+        # Pre-flight check: verify Node Bridge & AbletonJS connection
+        try:
+            sync_chk = await bridge.get("http://localhost:8005/api/v1/ableton/sync", timeout=4.0)
+            sync_json = sync_chk.json()
+            if sync_json.get("status") != "success":
+                part_errors.append(f"AbletonJS未接続: {sync_json.get('msg', 'Unknown')}")
+        except Exception as br_err:
+            part_errors.append(f"Bridge(8005)接続不可: {br_err}")
+
         # Sync BPM if blueprint changed it significantly
-        if abs(target_bpm - current_bpm) >= 1.0:
+        if not part_errors and abs(target_bpm - current_bpm) >= 1.0:
             await bridge.post(
                 "http://localhost:8005/api/v1/ableton/execute",
                 json={"action": "set_bpm", "params": {"bpm": target_bpm}},
@@ -827,6 +837,7 @@ async def run_team_session(
         for res in composed_results:
             if isinstance(res, Exception):
                 print(f"⚠️ [TEAM PART ERROR] {res}")
+                part_errors.append(f"AI生成エラー: {str(res)[:100]}")
                 continue
 
             cid = res["car_id"]
@@ -837,7 +848,7 @@ async def run_team_session(
             if "sample_result" in res:
                 s_res = res["sample_result"]
                 if s_res.get("status") == "success":
-                    await bridge.post(
+                    b_imp = await bridge.post(
                         "http://localhost:8005/api/v1/ableton/execute",
                         json={
                             "action": "import_audio_loop",
@@ -848,6 +859,11 @@ async def run_team_session(
                             },
                         },
                     )
+                    imp_json = b_imp.json()
+                    if imp_json.get("status") == "success":
+                        executed_summaries.append(f"{part.get('track_name')} ({s_res['source']})")
+                    else:
+                        part_errors.append(f"サンプル読込失敗: {imp_json.get('msg', 'Unknown')}")
                     await broadcast_fn({
                         "type": "SAMPLE_GENERATED",
                         "file": s_res["public_url"],
@@ -855,7 +871,8 @@ async def run_team_session(
                         "bpm": target_bpm,
                         "key": target_key,
                     })
-                    executed_summaries.append(f"{part.get('track_name')} ({s_res['source']})")
+                else:
+                    part_errors.append(f"サンプル未検出: {s_res.get('msg', '')}")
                 if cid in remaining_cars:
                     remaining_cars.remove(cid)
                     await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": list(remaining_cars)})
@@ -864,6 +881,7 @@ async def run_team_session(
             # Case B: MIDI + Soft Synth + Patch Recipe + Articulation
             notes = res.get("notes") or []
             if not notes:
+                part_errors.append(f"{car_jp}: MIDIノートが0件でした")
                 continue
 
             inst_name = part.get("instrument") or "Wavetable"
@@ -897,29 +915,34 @@ async def run_team_session(
                 "msg": f">>> {car_jp}: WRITING '{part.get('track_name')}' ({inst_name})...",
             })
 
-            b_resp = await bridge.post(
-                "http://localhost:8005/api/v1/ableton/execute",
-                json={
-                    "action": "build_midi_part",
-                    "params": {
-                        "track_name": part.get("track_name", "AI Track"),
-                        "instrument_name": inst_name,
-                        "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
-                        "color_index": recipe.get("color_index", 11),
-                        "volume_db": recipe.get("volume_db", -6.5),
-                        "device_parameters": dev_params,
-                        "fx_chain": recipe.get("fx_chain", []),
-                        "clip_name": f"{part.get('track_name', 'Part')} ({target_key})",
-                        "clip_length_beats": clip_beats,
-                        "notes": notes,
-                        "fire_clip": True,
+            try:
+                b_resp = await bridge.post(
+                    "http://localhost:8005/api/v1/ableton/execute",
+                    json={
+                        "action": "build_midi_part",
+                        "params": {
+                            "track_name": part.get("track_name", "AI Track"),
+                            "instrument_name": inst_name,
+                            "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
+                            "color_index": recipe.get("color_index", 11),
+                            "volume_db": recipe.get("volume_db", -6.5),
+                            "device_parameters": dev_params,
+                            "fx_chain": recipe.get("fx_chain", []),
+                            "clip_name": f"{part.get('track_name', 'Part')} ({target_key})",
+                            "clip_length_beats": clip_beats,
+                            "notes": notes,
+                            "fire_clip": True,
+                        },
                     },
-                },
-            )
-            b_json = b_resp.json()
-            if b_json.get("status") == "success":
-                used_inst = (b_json.get("data") or {}).get("instrument") or inst_name
-                executed_summaries.append(f"『{part.get('track_name')}』({used_inst}: {len(notes)}音)")
+                )
+                b_json = b_resp.json()
+                if b_json.get("status") == "success":
+                    used_inst = (b_json.get("data") or {}).get("instrument") or inst_name
+                    executed_summaries.append(f"『{part.get('track_name')}』({used_inst}: {len(notes)}音)")
+                else:
+                    part_errors.append(f"{part.get('track_name')}: {b_json.get('msg', 'Bridge error')}")
+            except Exception as w_err:
+                part_errors.append(f"{part.get('track_name')}: {str(w_err)[:90]}")
 
             if cid in remaining_cars:
                 remaining_cars.remove(cid)
@@ -938,7 +961,8 @@ async def run_team_session(
         await broadcast_fn({"type": "SUCCESS", "msg": "TEAM COMPOSITION COMPLETE!"})
         return {"status": "success", "results": [{"action": "team_compose", "tracks": executed_summaries}]}
     else:
-        err_msg = "うぅ…Abletonへの書き込みがうまくいかなかったワン。Abletonが起動していてRemote Script（AbletonJS）が繋がっているか確認してほしいワン！"
+        detail = f"（詳細: {part_errors[0]}）" if part_errors else ""
+        err_msg = f"うぅ…Abletonへの書き込みがうまくいかなかったワン。Abletonが起動していてRemote Script（AbletonJS）が繋がっているか確認してほしいワン！{detail}"
         await broadcast_fn({"type": "DOG_ADVICE", "advice": err_msg})
-        await broadcast_fn({"type": "ERROR", "msg": "ABLETON WRITE FAILED"})
+        await broadcast_fn({"type": "ERROR", "msg": part_errors[0] if part_errors else "ABLETON WRITE FAILED"})
         return {"status": "error", "msg": err_msg}

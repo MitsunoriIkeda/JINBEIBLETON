@@ -309,7 +309,7 @@ export const Stage: React.FC<StageProps> = ({
             {/* --- TOP 'エイブルトン' BUTTON = UNIFIED MAIN MIC --- */}
             <motion.img
                 src="./assets/title.png"
-                className={getModuleClass('title', isListening ? 'mic-active generating-glow' : '')}
+                className={`full-layer no-click hover-expand ${isListening ? 'mic-active vibrate-engine generating-glow' : ''}`}
                 alt="Main Mic Title"
                 style={getModuleStyle('title', 20)}
             />
@@ -434,7 +434,6 @@ export const Stage: React.FC<StageProps> = ({
                 onPointerDown={() => handlePointerDown('title')}
                 onPointerUp={() => handlePointerUp('title', () => {
                     setCurrentMode('team');
-                    activateModule('title');
                     eventBus.emit(EVENTS.TRIGGER_VOICE, 'team');
                 })}></div>
             

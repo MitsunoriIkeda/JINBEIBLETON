@@ -78,6 +78,8 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
                     p.setTeamActiveCars(activeCars);
                     if (activeCars.length > 0) {
                         p.setIsGenerating(true);
+                    } else {
+                        p.setActiveModuleState(null);
                     }
                 }
 
@@ -148,6 +150,8 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
                 if (data.type === 'SUCCESS') {
                     p.setTeamActiveCars([]);
                     p.setIsGenerating(false);
+                    p.setIsListening(false);
+                    p.setActiveModuleState(null);
                     p.setActiveVoiceMode(null);
                     p.setIsSuccess(true);
                     setStatusMessage(`>>> ${data.msg || 'SUCCESS'}`);
@@ -261,6 +265,8 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
                 if (data.type === 'ERROR') {
                     p.setTeamActiveCars([]);
                     p.setIsGenerating(false);
+                    p.setIsListening(false);
+                    p.setActiveModuleState(null);
                     p.setActiveVoiceMode(null);
                     setMidiLearningModule(null);
                     setStatusMessage(`❌ ${data.msg}`);

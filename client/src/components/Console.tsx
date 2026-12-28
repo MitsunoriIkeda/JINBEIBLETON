@@ -33,9 +33,8 @@ export const Console: React.FC<ConsoleProps> = ({
         geminiApiKey, openaiApiKey, claudeApiKey, deepseekApiKey,
         spliceToken, freesoundApiKey, localSamplePath,
         teamCars,
-        setCurrentMode, currentMode
+        setCurrentMode
     } = useAppState();
-    const [commandMode, setCommandMode] = useState<string>(currentMode || 'team');
     const [micVolume, setMicVolume] = useState(0);
 
     useEffect(() => {
@@ -47,14 +46,7 @@ export const Console: React.FC<ConsoleProps> = ({
     }, []);
 
     useEffect(() => {
-        if (currentMode) {
-            setCommandMode(currentMode);
-        }
-    }, [currentMode]);
-
-    useEffect(() => {
         const onChordMelody = () => {
-            setCommandMode('midi');
             setCurrentMode('midi');
             handleChordToMelody();
         };
@@ -68,7 +60,7 @@ export const Console: React.FC<ConsoleProps> = ({
         if (!val.trim()) return;
         setStatusMessage(">>> 🐶 JINBEI & TEAM ANALYZING...");
         setIsGenerating(true);
-        const currentReqMode = forceMode || commandMode;
+        const currentReqMode = forceMode || 'team';
         setActiveVoiceMode(currentReqMode);
         try {
             const resp = await fetch('http://localhost:8002/api/v1/voice/command', {
@@ -249,45 +241,16 @@ export const Console: React.FC<ConsoleProps> = ({
                 )}
             </div>
             <div className="console-footer">
-                <div className="mode-tabs">
-                    <div className={`mode-tab ctrl ${commandMode === 'team' ? 'active' : ''}`} onClick={(e) => {
-                        e.stopPropagation();
-                        setCommandMode('team');
-                        setCurrentMode('team');
-                    }}>🚗 TEAM</div>
-                    <div className={`mode-tab ctrl ${commandMode === 'control' ? 'active' : ''}`} onClick={(e) => {
-                        e.stopPropagation();
-                        setCommandMode('control');
-                        setCurrentMode('control');
-                    }}>🎛 CTRL</div>
-                    <div className={`mode-tab sampler ${commandMode === 'sampler' ? 'active' : ''}`} onClick={(e) => {
-                        e.stopPropagation();
-                        setCommandMode('sampler');
-                        setCurrentMode('sampler');
-                    }}>🎵 SAMPLE</div>
-                    <div className={`mode-tab midi ${commandMode === 'midi' ? 'active' : ''}`} onClick={(e) => {
-                        e.stopPropagation();
-                        setCommandMode('midi');
-                        setCurrentMode('midi');
-                    }}>🎹 MIDI</div>
-                    <div className={`mode-tab learning ${commandMode === 'learning' ? 'active' : ''}`} onClick={(e) => {
-                        e.stopPropagation();
-                        setCommandMode('learning');
-                        setCurrentMode('learning');
-                    }}>🚜 LEARN</div>
-                    <div className={`mode-tab advisor ${commandMode === 'advisor' ? 'active' : ''}`} onClick={(e) => {
-                        e.stopPropagation();
-                        setCommandMode('advisor');
-                        setCurrentMode('advisor');
-                    }}>🐶 ADVISOR</div>
-                </div>
                 <input
                     type="text"
-                    className={`command-input retro-text mode-${commandMode === 'team' ? 'control' : commandMode}`}
-                    placeholder={commandMode === 'team' ? "ASK JINBEI & AI TEAM (e.g. DnBのビートとSerumでリーズベース組んで / 劇伴ストリングス作って)..." : `ENTER ${commandMode.toUpperCase()} COMMAND...`}
+                    className="command-input retro-text mode-control"
+                    style={{ borderRadius: '8px' }}
+                    placeholder="ASK JINBEI & AI TEAM (e.g. DnBのビート組んで / 再生して / 無音削除して)..."
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === 'Enter') {
+                            e.preventDefault();
                             const val = e.currentTarget.value;
                             e.currentTarget.value = "";
                             handleCommandSubmit(val);
