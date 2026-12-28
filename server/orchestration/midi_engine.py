@@ -185,13 +185,11 @@ def generate_midi_clip(prompt: str, api_key: str = "", midi_engine: str = "cloud
             
             # Priority: Free Tier 'gemini-3-flash-preview' first, then newer stable models
             model_tiers = [
-                'gemini-3-flash-preview', 
-                'gemini-3.1-flash-lite',
-                'gemini-3.1-pro',
-                'gemini-1.5-flash-latest',
-                'gemini-1.5-pro-latest',
-                'gemini-1.5-pro',
-                'gemini-1.5-flash'
+                'gemini-4-neon',
+                'gemini-helium',
+                'gemini-4-carbon',
+                'gemini-4-hydrogen',
+                'gemini-3-flash-preview',
             ]
             
             for model_name in model_tiers:
@@ -210,19 +208,23 @@ def generate_midi_clip(prompt: str, api_key: str = "", midi_engine: str = "cloud
             if not success_model:
                 return {"status": "error", "error": "All Gemini models failed. No fallback allowed."}
 
-        # --- OPTION 2: CLOUD OPENAI ---
+        # --- OPTION 2: CLOUD OPENAI (GPT-6.3 ASTRA) ---
         elif midi_engine == "cloud_openai" and openai_key:
             try:
-                print(f"🚀 [MIDI ENGINE] TRYING OPENAI 'gpt-4o'...")
-                import openai
-                client = openai.OpenAI(api_key=openai_key)
-                res = client.chat.completions.create(
-                    model="gpt-4o",
-                    messages=[{"role": "system", "content": MIDI_SYSTEM_PROMPT}],
-                    response_format={ "type": "json_object" }
+                import asyncio
+                from orchestration.team_orchestrator import call_llm_provider
+                print("🚀 [MIDI ENGINE] TRYING OPENAI 'gpt-6.3-astra'...")
+                raw_response_text = asyncio.run(
+                    call_llm_provider(
+                        "cloud_openai",
+                        "gpt-6.3-astra",
+                        "Output ONLY valid JSON.",
+                        MIDI_SYSTEM_PROMPT,
+                        {"openai": openai_key},
+                        {},
+                    )
                 )
-                raw_response_text = res.choices[0].message.content.strip()
-                success_model = "OPENAI (GPT-4O)"
+                success_model = "OPENAI (GPT-6.3-ASTRA)"
                 print(f"✅ [MIDI ENGINE] Success with {success_model}")
             except Exception as e:
                 return {"status": "error", "error": f"OPENAI FAILED: {str(e)}"}

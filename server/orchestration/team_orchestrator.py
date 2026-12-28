@@ -193,17 +193,47 @@ async def call_llm_provider(
         api_key = (keys.get("gemini") or "").strip()
         if not api_key or not genai:
             raise RuntimeError("Gemini API Key not configured")
-        target_model = (model_name or "gemini-3-flash-preview").strip()
+        target_model = (model_name or "gemini-4-neon").strip()
         client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 
-        def _sync_gemini():
+        def _sync_gemini(mdl: str) -> str:
             resp = client.models.generate_content(
-                model=target_model,
+                model=mdl,
                 contents=f"{system_prompt}\n\n{user_prompt}",
             )
             return (resp.text or "").strip()
 
-        return await asyncio.to_thread(_sync_gemini)
+        try:
+            return await asyncio.to_thread(_sync_gemini, target_model)
+        except Exception as gem_err:
+            err_s = str(gem_err)
+            # If user's chosen model ID is 404/NOT_FOUND on their tier/region, discover highest unlocked Gemini 4 / 3 model!
+            if "404" in err_s or "NOT_FOUND" in err_s or "not found" in err_s.lower():
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as h_cli:
+                        mr = await h_cli.get(
+                            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+                        )
+                        if mr.status_code == 200:
+                            skip_t = ("embed", "imagen", "aqa", "veo", "tts", "attribution")
+                            avail = []
+                            for m in (mr.json().get("models") or []):
+                                methods = m.get("supportedGenerationMethods") or []
+                                if methods and "generateContent" not in methods:
+                                    continue
+                                mid = str(m.get("name") or "").replace("models/", "")
+                                if mid and not any(sk in mid.lower() for sk in skip_t):
+                                    avail.append(mid)
+                            for pref in ("gemini-4-neon", "gemini-helium", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4", "gemini-3"):
+                                matches = [mid for mid in avail if mid.lower().startswith(pref)]
+                                if matches:
+                                    fb_mdl = matches[0]
+                                    if fb_mdl != target_model:
+                                        print(f"🔄 [GEMINI] '{target_model}' unavailable on this key; using '{fb_mdl}'")
+                                        return await asyncio.to_thread(_sync_gemini, fb_mdl)
+                except Exception as disc_e:
+                    print(f"⚠️ [GEMINI MODEL DISCOVERY] {disc_e}")
+            raise gem_err
 
     elif provider == "cloud_openai":
         api_key = (keys.get("openai") or "").strip()
@@ -286,7 +316,7 @@ async def call_llm_provider(
                         # Exclude audio-only/tts/embedding/moderation/whisper endpoints
                         skip_tokens = ("embed", "tts", "whisper", "moderation", "dall-e", "image", "realtime", "transcribe", "audio")
                         chat_ids = [mid for mid in avail_ids if not any(sk in mid.lower() for sk in skip_tokens)]
-                        priority_prefixes = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6", "gpt-5", "gpt-4.1", "gpt-4o"]
+                        priority_prefixes = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2", "gpt-6.1", "gpt-6", "gpt-5.4", "gpt-5"]
                         chosen_fallback = None
                         for pref in priority_prefixes:
                             matches = sorted([mid for mid in chat_ids if mid.lower().startswith(pref)], reverse=True)
@@ -308,15 +338,15 @@ async def call_llm_provider(
         if not api_key:
             raise RuntimeError("Claude API Key not configured")
         target_model = (model_name or "claude-sonnet-5-6").strip()
-        # Omit deprecated sampling params (temperature/top_p) for 2026-10-21 & 2023-06-01 compatibility
-        payload = {
-            "model": target_model,
-            "max_tokens": max_tokens,
-            "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
-        }
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(
+
+        async def _post_claude(client: httpx.AsyncClient, mdl: str) -> httpx.Response:
+            payload = {
+                "model": mdl,
+                "max_tokens": max_tokens,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            r = await client.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={
                     "x-api-key": api_key,
@@ -326,8 +356,8 @@ async def call_llm_provider(
                 },
                 json=payload,
             )
-            if resp.status_code != 200:
-                resp = await client.post(
+            if r.status_code != 200:
+                r = await client.post(
                     "https://api.anthropic.com/v1/messages",
                     headers={
                         "Authorization": f"Bearer {api_key}",
@@ -336,6 +366,17 @@ async def call_llm_provider(
                     },
                     json=payload,
                 )
+            return r
+
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await _post_claude(client, target_model)
+            if resp.status_code == 404 or "not_found_error" in resp.text:
+                for fb_claude in ("claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2", "claude-haiku-5-5"):
+                    if fb_claude != target_model:
+                        resp_fb = await _post_claude(client, fb_claude)
+                        if resp_fb.status_code == 200:
+                            resp = resp_fb
+                            break
             if resp.status_code == 200:
                 blocks = resp.json().get("content") or []
                 texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
@@ -346,25 +387,33 @@ async def call_llm_provider(
         api_key = (keys.get("deepseek") or "").strip()
         if not api_key:
             raise RuntimeError("DeepSeek API Key not configured")
-        target_model = (model_name or "deepseek-chat").strip()
+        target_model = (model_name or "deepseek-flash").strip()
+        # Migrate retired pre-V4 DeepSeek model IDs automatically if still passed
+        if target_model == "deepseek-chat":
+            target_model = "deepseek-flash"
+        elif target_model == "deepseek-reasoner":
+            target_model = "deepseek-v4-pro"
         async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(
-                "https://api.deepseek.com/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": target_model,
-                    "max_tokens": max_tokens,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
-            )
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"].strip()
+            for ds_mdl in dict.fromkeys([target_model, "deepseek-flash", "deepseek-v4-pro"]):
+                resp = await client.post(
+                    "https://api.deepseek.com/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": ds_mdl,
+                        "max_tokens": max_tokens,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    },
+                )
+                if resp.status_code == 200:
+                    return resp.json()["choices"][0]["message"]["content"].strip()
+                if resp.status_code not in (400, 404):
+                    break
             raise RuntimeError(f"DeepSeek Error ({resp.status_code}): {resp.text[:180]}")
 
     elif provider == "local_ollama":
@@ -481,7 +530,7 @@ async def resolve_active_team(
     # Default car layout if frontend didn't send custom teamCars yet
     default_cars = {
         "red": {"provider": "cloud_openai", "model": "gpt-6.3-astra", "role": "beat_and_riff", "enabled": True},
-        "yellow": {"provider": "cloud_gemini", "model": "gemini-3-flash-preview", "role": "harmony_and_melody", "enabled": True},
+        "yellow": {"provider": "cloud_gemini", "model": "gemini-4-neon", "role": "harmony_and_melody", "enabled": True},
         "blue": {"provider": "cloud_claude", "model": "claude-sonnet-5-6", "role": "synth_and_strings", "enabled": True},
         "tractor": {"provider": "local_ollama", "model": local_cfg.get("model", "gemma4:latest"), "role": "samples_and_utility", "enabled": True},
     }
@@ -504,10 +553,10 @@ async def resolve_active_team(
     # and assign it to a single lead car so the user isn't left stranded when they entered 1 key!
     if not active:
         fallback_order = [
-            ("yellow", "cloud_gemini", "gemini-3-flash-preview"),
+            ("yellow", "cloud_gemini", "gemini-4-neon"),
             ("red", "cloud_openai", "gpt-6.3-astra"),
             ("blue", "cloud_claude", "claude-sonnet-5-6"),
-            ("tractor", "cloud_deepseek", "deepseek-chat"),
+            ("tractor", "cloud_deepseek", "deepseek-flash"),
             ("tractor", "local_ollama", local_cfg.get("model", "gemma4:latest")),
         ]
         for c_id, prov, def_mod in fallback_order:

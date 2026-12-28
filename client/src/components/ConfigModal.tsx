@@ -10,11 +10,11 @@ interface ConfigModalProps {
 }
 
 const MODEL_SUGGESTIONS: Record<TeamProvider, string[]> = {
-    cloud_openai: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-4.1', 'gpt-4o'],
-    cloud_gemini: ['gemini-3-flash-preview', 'gemini-3.5-flash', 'gemini-3.5-pro'],
-    cloud_claude: ['claude-sonnet-5-6', 'claude-opus-5-6', 'claude-3-5-sonnet-20241022'],
-    cloud_deepseek: ['deepseek-chat', 'deepseek-reasoner'],
-    local_ollama: ['gemma4:latest', 'gemma4:e4b', 'qwen2.5-coder:7b'],
+    cloud_openai: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.4'],
+    cloud_gemini: ['gemini-4-neon', 'gemini-helium', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3-flash-preview'],
+    cloud_claude: ['claude-sonnet-5-6', 'claude-opus-5-6', 'claude-fable-5-2', 'claude-haiku-5-5'],
+    cloud_deepseek: ['deepseek-flash', 'deepseek-v4-pro'],
+    local_ollama: ['gemma4:latest', 'gemma4:e4b', 'gemma4:12b', 'qwen3-coder:30b', 'qwen3:latest'],
 };
 
 const CAR_META: Array<{ id: 'red' | 'yellow' | 'blue' | 'tractor'; title: string; color: string; desc: string }> = [
@@ -40,6 +40,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({ isOpen, focusedCar, on
     const [activeTab, setActiveTab] = useState<'team' | 'keys'>('team');
     const [availableModels, setAvailableModels] = useState<string[]>([]);
     const [openaiModels, setOpenaiModels] = useState<string[]>([]);
+    const [geminiModels, setGeminiModels] = useState<string[]>([]);
     const [localOnline, setLocalOnline] = useState<boolean>(false);
     const [availableMics, setAvailableMics] = useState<MediaDeviceInfo[]>([]);
     const [learnedInfo, setLearnedInfo] = useState<{ count: number; bpmRange?: string; keys?: string[] }>({ count: 0 });
@@ -113,14 +114,35 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({ isOpen, focusedCar, on
                                 .sort()
                                 .reverse();
                             if (ids.length > 0) {
-                                setOpenaiModels(Array.from(new Set(['gpt-6.3-astra', ...ids])));
+                                setOpenaiModels(Array.from(new Set([...MODEL_SUGGESTIONS.cloud_openai, ...ids])));
+                            }
+                        }
+                    })
+                    .catch(() => {});
+            }
+
+            if (geminiApiKey && geminiApiKey.trim()) {
+                fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiApiKey.trim())}`)
+                    .then(res => res.json())
+                    .then(data => {
+                        if (Array.isArray(data.models)) {
+                            const skip = ['embed', 'imagen', 'aqa', 'veo', 'tts', 'attribution'];
+                            const ids = data.models
+                                .filter((m: any) => {
+                                    const methods: string[] = m.supportedGenerationMethods || [];
+                                    return methods.length === 0 || methods.includes('generateContent');
+                                })
+                                .map((m: any) => String(m.name || '').replace(/^models\//, ''))
+                                .filter((id: string) => id && !skip.some(s => id.toLowerCase().includes(s)));
+                            if (ids.length > 0) {
+                                setGeminiModels(Array.from(new Set([...MODEL_SUGGESTIONS.cloud_gemini, ...ids])));
                             }
                         }
                     })
                     .catch(() => {});
             }
         }
-    }, [isOpen, localAiBaseUrl, localAiProvider, openaiApiKey]);
+    }, [isOpen, localAiBaseUrl, localAiProvider, openaiApiKey, geminiApiKey]);
 
     const handleProviderChange = (provider: 'ollama' | 'lm-studio' | 'custom') => {
         setLocalAiProvider(provider);
@@ -199,7 +221,9 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({ isOpen, focusedCar, on
                                         ? availableModels
                                         : (cfg.provider === 'cloud_openai' && openaiModels.length > 0
                                             ? openaiModels
-                                            : MODEL_SUGGESTIONS[cfg.provider]);
+                                            : (cfg.provider === 'cloud_gemini' && geminiModels.length > 0
+                                                ? geminiModels
+                                                : MODEL_SUGGESTIONS[cfg.provider]));
 
                                     return (
                                         <div

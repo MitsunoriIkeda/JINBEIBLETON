@@ -104,16 +104,24 @@ async def transcribe_audio(audio_bytes: bytes, api_key: str = "", language: str 
             
             print(f"🎙 [STT] Using Gemini Cloud ({len(audio_bytes)} bytes)...")
             
-            response = client.models.generate_content(
-                model='gemini-3-flash-preview',
-                contents=[
-                    types.Part.from_bytes(
-                        data=audio_bytes,
-                        mime_type='audio/wav'
-                    ),
-                    types.Part.from_text(text=f"Transcribe this audio strictly. Language is {language}. Return ONLY the transcribed text, nothing else. If no speech is detected, return an empty string.")
-                ]
-            )
+            response = None
+            for stt_mdl in ('gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-3-flash-preview'):
+                try:
+                    response = client.models.generate_content(
+                        model=stt_mdl,
+                        contents=[
+                            types.Part.from_bytes(
+                                data=audio_bytes,
+                                mime_type='audio/wav'
+                            ),
+                            types.Part.from_text(text=f"Transcribe this audio strictly. Language is {language}. Return ONLY the transcribed text, nothing else. If no speech is detected, return an empty string.")
+                        ]
+                    )
+                    break
+                except Exception:
+                    continue
+            if response is None:
+                raise RuntimeError("All Gemini STT models failed")
             
             text = response.text.strip()
             print(f"✅ [STT-GEMINI] Result: '{text}'")

@@ -28,7 +28,7 @@ def compress_audio(input_path: str):
         print(f"⚠️ [COMPRESSION] afconvert failed: {e}")
         return input_path
 
-def analyze_audio_with_gemini(file_path: str, api_key: str, bpm: float = 120.0, preferred_model: str = "gemini-3.5-flash"):
+def analyze_audio_with_gemini(file_path: str, api_key: str, bpm: float = 120.0, preferred_model: str = "gemini-4-neon"):
     """
     Uploads audio to Gemini with absolute connection stability.
     """
@@ -97,7 +97,7 @@ def analyze_audio_with_gemini(file_path: str, api_key: str, bpm: float = 120.0, 
     """
 
     # 4. Generate
-    all_models = ["gemini-3.5-flash", "gemini-3.5-pro", "gemini-3-flash-preview", "gemini-3-pro-preview", "gemini-1.5-pro", "gemini-2.0-flash-exp", "gemini-1.5-flash"]
+    all_models = ["gemini-4-neon", "gemini-helium", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3-flash-preview"]
     if preferred_model in all_models: all_models.remove(preferred_model)
     models_to_try = [preferred_model] + all_models
     

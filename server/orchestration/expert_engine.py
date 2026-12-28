@@ -81,13 +81,11 @@ End with: "If this looks good, just say 'OK' or 'Do it', and Jinbei will handle 
         
         # Match the model tiers used in main.py
         model_tiers = [
-            'gemini-3.5-flash',
-            'gemini-3.5-pro',
-            'gemini-3-flash-preview', 
-            'gemini-3.1-flash-lite',
-            'gemini-3.1-pro',
-            'gemini-1.5-flash-latest',
-            'gemini-1.5-pro-latest'
+            'gemini-4-neon',
+            'gemini-helium',
+            'gemini-4-carbon',
+            'gemini-4-hydrogen',
+            'gemini-3-flash-preview',
         ]
         
         # If the frontend specifically requested a gemini model, put it first

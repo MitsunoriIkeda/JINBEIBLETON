@@ -504,11 +504,11 @@ async def parse_voice_to_actions(text: str, command: VoiceCommand, current_key: 
         MODE PREFERENCE: {mode_context}
         """
 
-        # --- OPTION 1: CLOUD GENAI (GEMINI 3) ---
+        # --- OPTION 1: CLOUD GENAI (GEMINI 4) ---
         if command.engine == "cloud_gemini" and genai and command.geminiKey:
             try:
                 client = genai.Client(api_key=command.geminiKey, http_options={'api_version': 'v1beta'})
-                model_tiers = ['gemini-3.5-flash', 'gemini-3.5-pro', 'gemini-3-flash-preview', 'gemini-3.1-pro-preview', 'gemini-2.0-flash']
+                model_tiers = ['gemini-4-neon', 'gemini-helium', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3-flash-preview']
                 for model_name in model_tiers:
                     try:
                         print(f"🚀 [LLM] TRYING CLOUD MODEL: '{model_name}'...")
@@ -527,64 +527,36 @@ async def parse_voice_to_actions(text: str, command: VoiceCommand, current_key: 
             except Exception as e:
                 print(f"❌ [CLOUD ERROR] {e}")
                 return []
-        # --- OPTION 2: CLOUD CLAUDE (ANTHROPIC) ---
+        # --- OPTION 2: CLOUD CLAUDE (ANTHROPIC CLAUDE 5.6) ---
         elif command.engine == "cloud_claude" and command.claudeKey:
             try:
-                print(f"🚀 [LLM] TRYING CLOUD MODEL: 'claude-3-5-sonnet-20241022'...")
-                async with httpx.AsyncClient() as client:
-                    resp = await client.post(
-                        "https://api.anthropic.com/v1/messages",
-                        headers={
-                            "x-api-key": command.claudeKey,
-                            "anthropic-version": "2023-06-01",
-                            "content-type": "application/json"
-                        },
-                        json={
-                            "model": "claude-3-5-sonnet-20241022",
-                            "max_tokens": 1024,
-                            "system": f"{current_context}\n{SYSTEM_PROMPT}",
-                            "messages": [
-                                {"role": "user", "content": text}
-                            ]
-                        },
-                        timeout=30.0
-                    )
-                    
-                    if resp.status_code == 200:
-                        parsed_json_string = resp.json()["content"][0]["text"]
-                        print(f"✅ [LLM] SUCCESS WITH CLAUDE")
-                    else:
-                        raise Exception(f"Claude API Error: {resp.text}")
+                from orchestration.team_orchestrator import call_llm_provider
+                parsed_json_string = await call_llm_provider(
+                    "cloud_claude",
+                    "claude-sonnet-5-6",
+                    f"{current_context}\n{SYSTEM_PROMPT}",
+                    text,
+                    {"claude": command.claudeKey},
+                    {},
+                )
+                print("✅ [LLM] SUCCESS WITH CLAUDE 5.6")
             except Exception as e:
                 print(f"❌ [CLOUD ERROR] {e}")
                 return []
                 
-        # --- OPTION 3: CLOUD OPENAI ---
+        # --- OPTION 3: CLOUD OPENAI (GPT-6.3 ASTRA) ---
         elif command.engine == "cloud_openai" and command.openaiKey:
             try:
-                print(f"🚀 [LLM] TRYING CLOUD MODEL: 'gpt-4o'...")
-                async with httpx.AsyncClient() as client:
-                    resp = await client.post(
-                        "https://api.openai.com/v1/chat/completions",
-                        headers={
-                            "Authorization": f"Bearer {command.openaiKey}",
-                            "content-type": "application/json"
-                        },
-                        json={
-                            "model": "gpt-4o",
-                            "messages": [
-                                {"role": "system", "content": f"{current_context}\n{SYSTEM_PROMPT}"},
-                                {"role": "user", "content": text}
-                            ]
-                        },
-                        timeout=30.0
-                    )
-                    
-                    if resp.status_code == 200:
-                        parsed_json_string = resp.json()["choices"][0]["message"]["content"]
-                        print(f"✅ [LLM] SUCCESS WITH OPENAI")
-                    else:
-                        raise Exception(f"OpenAI API Error: {resp.text}")
+                from orchestration.team_orchestrator import call_llm_provider
+                parsed_json_string = await call_llm_provider(
+                    "cloud_openai",
+                    "gpt-6.3-astra",
+                    f"{current_context}\n{SYSTEM_PROMPT}",
+                    text,
+                    {"openai": command.openaiKey},
+                    {},
+                )
+                print("✅ [LLM] SUCCESS WITH OPENAI ASTRA")
             except Exception as e:
                 print(f"❌ [CLOUD ERROR] {e}")
                 return []
@@ -1104,7 +1076,7 @@ async def process_voice_command(command: VoiceCommand):
                         file_path=file_path,
                         api_key=api_key,
                         bpm=current_bpm,
-                        preferred_model="gemini-3.5-flash"
+                        preferred_model="gemini-4-neon"
                     )
                 except Exception as ex:
                     print(f"❌ [GEMINI ANALYSIS ERROR] {ex}")

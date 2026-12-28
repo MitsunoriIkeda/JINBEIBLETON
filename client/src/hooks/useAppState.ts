@@ -41,6 +41,7 @@ interface AppState {
 
     // Multi-AI Car Team Roster
     teamCars: TeamCarsMap;
+    modelCatalogVersion: number;
 
     // Sample Search Config
     sampleSearchEngineType: 'freesound' | 'local' | 'splice_mcp';
@@ -87,6 +88,8 @@ interface AppState {
     setMidiLearningModule: (moduleId: string | null) => void;
 }
 
+const LATEST_MODEL_CATALOG_VERSION = 20261228;
+
 const DEFAULT_TEAM_CARS: TeamCarsMap = {
     red: {
         provider: 'cloud_openai',
@@ -96,7 +99,7 @@ const DEFAULT_TEAM_CARS: TeamCarsMap = {
     },
     yellow: {
         provider: 'cloud_gemini',
-        model: 'gemini-3-flash-preview',
+        model: 'gemini-4-neon',
         role: 'CHORDS & ARRANGE',
         enabled: true,
     },
@@ -141,6 +144,7 @@ export const useAppState = create<AppState>()(
             currentMode: 'team',
 
             teamCars: DEFAULT_TEAM_CARS,
+            modelCatalogVersion: LATEST_MODEL_CATALOG_VERSION,
 
             sampleSearchEngineType: 'freesound',
             freesoundApiKey: '',
@@ -204,15 +208,33 @@ export const useAppState = create<AppState>()(
             name: 'cockpit-storage',
             merge: (persistedState: any, currentState) => {
                 const merged = { ...currentState, ...(persistedState || {}) };
+                const savedVer = Number(persistedState?.modelCatalogVersion || 0);
                 if (merged.teamCars) {
                     const fixedCars = { ...merged.teamCars };
+                    const legacyModelUpgrades: Record<string, string> = {
+                        'gpt-6-3-astra': 'gpt-6.3-astra',
+                        'gpt-6-2-astra': 'gpt-6.2-astra',
+                        'gpt-4o': 'gpt-6.3-astra',
+                        'gpt-4.1': 'gpt-6.3-astra',
+                        'gemini-3.5-flash': 'gemini-4-neon',
+                        'gemini-3.5-pro': 'gemini-4-neon',
+                        'gemini-3-flash-preview': 'gemini-4-neon',
+                        'claude-3-5-sonnet-20241022': 'claude-sonnet-5-6',
+                        'deepseek-chat': 'deepseek-flash',
+                        'deepseek-reasoner': 'deepseek-v4-pro',
+                    };
                     (['red', 'yellow', 'blue', 'tractor'] as const).forEach((cid) => {
-                        if (fixedCars[cid] && fixedCars[cid].model === 'gpt-6-3-astra') {
-                            fixedCars[cid] = { ...fixedCars[cid], model: 'gpt-6.3-astra' };
+                        const car = fixedCars[cid];
+                        if (!car) return;
+                        if (car.model === 'gpt-6-3-astra') {
+                            fixedCars[cid] = { ...car, model: 'gpt-6.3-astra' };
+                        } else if (savedVer < LATEST_MODEL_CATALOG_VERSION && legacyModelUpgrades[car.model]) {
+                            fixedCars[cid] = { ...car, model: legacyModelUpgrades[car.model] };
                         }
                     });
                     merged.teamCars = fixedCars;
                 }
+                merged.modelCatalogVersion = LATEST_MODEL_CATALOG_VERSION;
                 return merged;
             },
             partialize: (state) => ({
@@ -227,6 +249,7 @@ export const useAppState = create<AppState>()(
                 localAiProvider: state.localAiProvider,
                 localAiBaseUrl: state.localAiBaseUrl,
                 teamCars: state.teamCars,
+                modelCatalogVersion: state.modelCatalogVersion,
 
                 sampleEngine: state.sampleEngine,
                 transcriptionEngine: state.transcriptionEngine,
