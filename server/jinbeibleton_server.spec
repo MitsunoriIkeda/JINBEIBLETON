@@ -70,6 +70,10 @@ hiddenimports += [
     'orchestration.mixing_engine',
     'orchestration.ableton_control',
     'orchestration.ableton_shortcuts',
+    'orchestration.als_engine',
+    'orchestration.sample_hunter',
+    'orchestration.articulation_engine',
+    'orchestration.team_orchestrator',
 ]
 
 # MLX / Whisper - include only if available (optional heavy deps)

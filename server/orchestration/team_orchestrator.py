@@ -1,0 +1,944 @@
+"""
+JINBEIBLETON v2.0 Multi-AI Team Orchestrator (Hermes-Style Producer Studio).
+- Strictly uses ONLY AI providers whose API keys are entered (or verified local AI).
+- Respects user-configured model selections per car without server-side hardcoding.
+- Uses compact token-minimal prompts enriched with the user's learned .als habits
+  and installed soft-synth inventory.
+- Coordinates parallel composition across active cars while Jinbei cheers them on
+  and streams car vibration states over WebSocket, then executes sequentially into Ableton.
+"""
+
+import asyncio
+import json
+import os
+import random
+import re
+from pathlib import Path
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
+
+import httpx
+
+from orchestration.advisor_engine import load_plugin_inventory
+from orchestration.als_engine import get_compact_habit_prompt, strip_silence_from_als
+from orchestration.articulation_engine import (
+    apply_strings_articulation_and_export_cc_midi,
+    get_patch_recipe,
+)
+from orchestration.sample_hunter import hunt_sample
+
+try:
+    from google import genai
+except ImportError:
+    genai = None
+
+
+CAR_DISPLAY_NAMES = {
+    "red": "赤い車",
+    "yellow": "黄色い車",
+    "blue": "青い車",
+    "tractor": "トラクター",
+}
+
+PROVIDER_LABELS = {
+    "cloud_openai": "OpenAI / Astra",
+    "cloud_gemini": "Gemini",
+    "cloud_claude": "Claude",
+    "cloud_deepseek": "DeepSeek",
+    "local_ollama": "Local AI",
+}
+
+SCALE_INTERVALS = {
+    "Major": [0, 2, 4, 5, 7, 9, 11],
+    "Minor": [0, 2, 3, 5, 7, 8, 10],
+}
+
+NOTE_TO_PC = {
+    "C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3,
+    "E": 4, "F": 5, "F#": 6, "GB": 6, "G": 7, "G#": 8,
+    "AB": 8, "A": 9, "A#": 10, "BB": 10, "B": 11,
+}
+
+
+def get_allowed_pitch_classes(key_str: str) -> List[int]:
+    parts = (key_str or "C Minor").strip().split()
+    root_name = parts[0].upper() if parts else "C"
+    mode_name = "Minor" if (len(parts) > 1 and "min" in parts[1].lower()) else "Major"
+    root_pc = NOTE_TO_PC.get(root_name, 0)
+    return [(root_pc + iv) % 12 for iv in SCALE_INTERVALS[mode_name]]
+
+
+def snap_pitch_to_scale(pitch: int, allowed_pcs: List[int], is_drum: bool = False) -> int:
+    if is_drum or not allowed_pcs:
+        return max(0, min(127, pitch))
+    pc = pitch % 12
+    if pc in allowed_pcs:
+        return max(0, min(127, pitch))
+    best_p = pitch
+    best_dist = 99
+    for delta in (-1, 1, -2, 2):
+        cand = pitch + delta
+        if 0 <= cand <= 127 and (cand % 12) in allowed_pcs:
+            if abs(delta) < best_dist:
+                best_dist = abs(delta)
+                best_p = cand
+    return best_p
+
+
+async def check_local_ai_online(provider: str, base_url: str) -> bool:
+    url = (base_url or "http://localhost:11434").rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as client:
+            if provider == "ollama":
+                r = await client.get(f"{url}/api/tags")
+                return r.status_code == 200
+            r = await client.get(f"{url}/v1/models")
+            return r.status_code == 200
+    except Exception:
+        return False
+
+
+def get_installed_synths_context() -> Tuple[List[str], str]:
+    """Returns (list_of_installed_synths, compact_prompt_line)."""
+    inv = load_plugin_inventory() or {}
+    native_inst = inv.get("instruments") or [
+        "Wavetable", "Drift", "Operator", "Analog", "Electric", "Meld", "Drum Rack", "Simpler"
+    ]
+    plugins = inv.get("plugins") or []
+    known_synth_keywords = [
+        "serum", "massive", "vital", "diva", "omnisphere", "kontakt", "spitfire",
+        "pigments", "phase plant", "sylenth", "nexus", "keyscape", "trilian",
+        "labs", "bbc", "strings", "orchestra", "astra", "sub", "vast", "piano",
+    ]
+    matched_3rd: List[str] = []
+    for p in plugins:
+        pl = p.lower()
+        if any(k in pl for k in known_synth_keywords) and "fx" not in pl:
+            matched_3rd.append(p)
+    all_synths = list(dict.fromkeys(matched_3rd[:25] + native_inst[:15]))
+    summary = "Available Instruments: " + ", ".join(all_synths[:28])
+    return all_synths, summary
+
+
+async def call_llm_provider(
+    provider: str,
+    model_name: str,
+    system_prompt: str,
+    user_prompt: str,
+    keys: Dict[str, str],
+    local_cfg: Dict[str, str],
+    max_tokens: int = 1400,
+) -> str:
+    """
+    Calls ONLY the specified provider using the user's configured model_name and API key.
+    Raises RuntimeError if key is missing or call fails.
+    """
+    if provider == "cloud_gemini":
+        api_key = (keys.get("gemini") or "").strip()
+        if not api_key or not genai:
+            raise RuntimeError("Gemini API Key not configured")
+        target_model = (model_name or "gemini-3-flash-preview").strip()
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+
+        def _sync_gemini():
+            resp = client.models.generate_content(
+                model=target_model,
+                contents=f"{system_prompt}\n\n{user_prompt}",
+            )
+            return (resp.text or "").strip()
+
+        return await asyncio.to_thread(_sync_gemini)
+
+    elif provider == "cloud_openai":
+        api_key = (keys.get("openai") or "").strip()
+        if not api_key:
+            raise RuntimeError("OpenAI API Key not configured")
+        target_model = (model_name or "gpt-6-3-astra").strip()
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": target_model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                },
+            )
+            if resp.status_code == 200:
+                return resp.json()["choices"][0]["message"]["content"].strip()
+            # Fallback to OpenAI Responses API for newer frontier reasoning endpoints
+            r2 = await client.post(
+                "https://api.openai.com/v1/responses",
+                headers=headers,
+                json={
+                    "model": target_model,
+                    "instructions": system_prompt,
+                    "input": user_prompt,
+                },
+            )
+            if r2.status_code == 200:
+                d2 = r2.json()
+                if d2.get("output_text"):
+                    return d2["output_text"].strip()
+                for item in d2.get("output", []):
+                    for c in item.get("content", []):
+                        if c.get("text"):
+                            return c["text"].strip()
+            raise RuntimeError(f"OpenAI Error ({resp.status_code}): {resp.text[:180]}")
+
+    elif provider == "cloud_claude":
+        api_key = (keys.get("claude") or "").strip()
+        if not api_key:
+            raise RuntimeError("Claude API Key not configured")
+        target_model = (model_name or "claude-sonnet-5-6").strip()
+        # Omit deprecated sampling params (temperature/top_p) for 2026-10-21 & 2023-06-01 compatibility
+        payload = {
+            "model": target_model,
+            "max_tokens": max_tokens,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": api_key,
+                    "Authorization": f"Bearer {api_key}",
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json=payload,
+            )
+            if resp.status_code != 200:
+                resp = await client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "anthropic-version": "2026-10-21",
+                        "content-type": "application/json",
+                    },
+                    json=payload,
+                )
+            if resp.status_code == 200:
+                blocks = resp.json().get("content") or []
+                texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+                return "\n".join(texts).strip()
+            raise RuntimeError(f"Claude Error ({resp.status_code}): {resp.text[:180]}")
+
+    elif provider == "cloud_deepseek":
+        api_key = (keys.get("deepseek") or "").strip()
+        if not api_key:
+            raise RuntimeError("DeepSeek API Key not configured")
+        target_model = (model_name or "deepseek-chat").strip()
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                "https://api.deepseek.com/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": target_model,
+                    "max_tokens": max_tokens,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                },
+            )
+            if resp.status_code == 200:
+                return resp.json()["choices"][0]["message"]["content"].strip()
+            raise RuntimeError(f"DeepSeek Error ({resp.status_code}): {resp.text[:180]}")
+
+    elif provider == "local_ollama":
+        loc_provider = local_cfg.get("provider", "ollama")
+        base_url = (local_cfg.get("base_url") or "http://localhost:11434").rstrip("/")
+        target_model = (model_name or local_cfg.get("model") or "gemma4:latest").strip()
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            if loc_provider == "ollama":
+                resp = await client.post(
+                    f"{base_url}/api/chat",
+                    json={
+                        "model": target_model,
+                        "stream": False,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    },
+                )
+                if resp.status_code == 200:
+                    return resp.json()["message"]["content"].strip()
+            else:
+                resp = await client.post(
+                    f"{base_url}/v1/chat/completions",
+                    json={
+                        "model": target_model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    },
+                )
+                if resp.status_code == 200:
+                    return resp.json()["choices"][0]["message"]["content"].strip()
+            raise RuntimeError(f"Local AI Error ({resp.status_code})")
+
+    raise RuntimeError(f"Unsupported provider: {provider}")
+
+
+def extract_json_object(raw_text: str) -> Any:
+    cleaned = (raw_text or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    # Try direct load
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
+    # Find outermost { ... } or [ ... ]
+    obj_start = cleaned.find("{")
+    obj_end = cleaned.rfind("}")
+    arr_start = cleaned.find("[")
+    arr_end = cleaned.rfind("]")
+
+    candidates = []
+    if obj_start >= 0 and obj_end > obj_start:
+        candidates.append((obj_start, cleaned[obj_start : obj_end + 1]))
+    if arr_start >= 0 and arr_end > arr_start:
+        candidates.append((arr_start, cleaned[arr_start : arr_end + 1]))
+    candidates.sort(key=lambda x: x[0])
+
+    for _, sub in candidates:
+        try:
+            return json.loads(sub)
+        except Exception:
+            continue
+    raise ValueError(f"Could not parse JSON from LLM output: {cleaned[:160]}")
+
+
+async def resolve_active_team(
+    team_cars: Dict[str, Dict[str, Any]],
+    keys: Dict[str, str],
+    local_cfg: Dict[str, str],
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Filters the user's configured car team so ONLY cars whose AI provider has a
+    valid entered API key (or online local AI) are eligible to run!
+    """
+    local_online = await check_local_ai_online(
+        local_cfg.get("provider", "ollama"),
+        local_cfg.get("base_url", "http://localhost:11434"),
+    )
+
+    def is_provider_usable(prov: str) -> bool:
+        if prov == "cloud_gemini":
+            return bool((keys.get("gemini") or "").strip()) and (genai is not None)
+        if prov == "cloud_openai":
+            return bool((keys.get("openai") or "").strip())
+        if prov == "cloud_claude":
+            return bool((keys.get("claude") or "").strip())
+        if prov == "cloud_deepseek":
+            return bool((keys.get("deepseek") or "").strip())
+        if prov == "local_ollama":
+            return local_online
+        return False
+
+    # Default car layout if frontend didn't send custom teamCars yet
+    default_cars = {
+        "red": {"provider": "cloud_openai", "model": "gpt-6-3-astra", "role": "beat_and_riff", "enabled": True},
+        "yellow": {"provider": "cloud_gemini", "model": "gemini-3-flash-preview", "role": "harmony_and_melody", "enabled": True},
+        "blue": {"provider": "cloud_claude", "model": "claude-sonnet-5-6", "role": "synth_and_strings", "enabled": True},
+        "tractor": {"provider": "local_ollama", "model": local_cfg.get("model", "gemma4:latest"), "role": "samples_and_utility", "enabled": True},
+    }
+    merged = team_cars if (team_cars and isinstance(team_cars, dict)) else default_cars
+
+    active: Dict[str, Dict[str, Any]] = {}
+    for car_id, cfg in merged.items():
+        if not cfg.get("enabled", True):
+            continue
+        prov = cfg.get("provider", "")
+        if is_provider_usable(prov):
+            active[car_id] = {
+                "car_id": car_id,
+                "provider": prov,
+                "model": cfg.get("model") or "",
+                "role": cfg.get("role", "composer"),
+            }
+
+    # If NO configured car had its assigned provider available, check if ANY key/local is usable
+    # and assign it to a single lead car so the user isn't left stranded when they entered 1 key!
+    if not active:
+        fallback_order = [
+            ("yellow", "cloud_gemini", "gemini-3-flash-preview"),
+            ("red", "cloud_openai", "gpt-6-3-astra"),
+            ("blue", "cloud_claude", "claude-sonnet-5-6"),
+            ("tractor", "cloud_deepseek", "deepseek-chat"),
+            ("tractor", "local_ollama", local_cfg.get("model", "gemma4:latest")),
+        ]
+        for c_id, prov, def_mod in fallback_order:
+            if is_provider_usable(prov):
+                user_mod = (merged.get(c_id) or {}).get("model") if (merged.get(c_id) or {}).get("provider") == prov else def_mod
+                active[c_id] = {
+                    "car_id": c_id,
+                    "provider": prov,
+                    "model": user_mod or def_mod,
+                    "role": "all_rounder",
+                }
+                break
+
+    return active
+
+
+def is_team_composition_intent(text: str) -> bool:
+    t = (text or "").lower()
+    team_keywords = [
+        "ビート", "曲を作", "1曲", "一曲", "打ち込", "リフ", "リーズベース", "reese",
+        "ストリングス", "劇伴", "オーケストラ", "アーティキュレーション", "strings",
+        "chill", "hiphop", "hip hop", "ヒップホップ", "dnb", "ドラムンベース", "テクノ",
+        "ハウス", "コード進行と", "ベースと", "ドラムと", "シンセで", "serum", "wavetable",
+        "drift", "operator", "もっと重い", "音色に変えて", "スネアの音", "キックの音",
+        "無音部分", "無音カット", "無音を削除", "splice", "スプライス", "組んで",
+    ]
+    return any(kw in t for kw in team_keywords)
+
+
+async def run_team_session(
+    prompt_text: str,
+    current_bpm: float,
+    current_key: str,
+    team_cars: Dict[str, Dict[str, Any]],
+    keys: Dict[str, str],
+    local_cfg: Dict[str, str],
+    broadcast_fn: Callable[[Dict[str, Any]], Coroutine[Any, Any, None]],
+    last_als_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Main entrypoint when Jinbei acts as Commander & Cheerleader for the AI Car Team!
+    """
+    t_low = prompt_text.lower()
+
+    # --- SPECIAL CASE 1: NON-DESTRUCTIVE .ALS STRIP SILENCE (0 LLM TOKENS!) ---
+    if any(k in t_low for k in ["無音部分", "無音カット", "無音を削除", "無音だけ", "strip silence"]):
+        await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": ["tractor"]})
+        await broadcast_fn({
+            "type": "DOG_ADVICE",
+            "advice": "了解だワン！トラクター出動！オーディオトラックの無音部分を波形解析してカットするワン！がんばれトラクター！🚜💨",
+        })
+        await broadcast_fn({"type": "STATUS", "msg": ">>> 🚜 TRACTOR: STRIPPING SILENCE FROM .ALS..."})
+
+        target_als = last_als_path
+        # Try locating .als from currently open Ableton clip path if not dropped yet
+        if not target_als or not os.path.exists(target_als):
+            try:
+                async with httpx.AsyncClient(timeout=6.0) as client:
+                    r = await client.post(
+                        "http://localhost:8005/api/v1/ableton/execute",
+                        json={"action": "get_selected_clip_path"},
+                    )
+                    f_path = (r.json().get("data") or {}).get("file_path")
+                    if f_path:
+                        p = Path(f_path).resolve()
+                        for parent in [p.parent, p.parent.parent, p.parent.parent.parent]:
+                            als_files = sorted(
+                                [x for x in parent.glob("*.als") if not x.name.endswith("_nosilence.als")],
+                                key=lambda x: x.stat().st_mtime,
+                                reverse=True,
+                            )
+                            if als_files:
+                                target_als = str(als_files[0])
+                                break
+            except Exception:
+                pass
+
+        if not target_als or not os.path.exists(target_als):
+            await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": []})
+            msg = "無音カットしたいプロジェクトを一度保存（Cmd+S）して、その `.als` ファイルを画面にドラッグ＆ドロップしてからもう一度言ってほしいワン！"
+            await broadcast_fn({"type": "DOG_ADVICE", "advice": msg})
+            await broadcast_fn({"type": "STATUS", "msg": "SYSTEM READY"})
+            return {"status": "error", "msg": msg}
+
+        res = await asyncio.to_thread(strip_silence_from_als, target_als)
+        await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": []})
+        if res.get("status") == "success":
+            out_name = os.path.basename(res["output_als"])
+            msg = f"完了だワン！トラクターがいい仕事したワン！✨ {res['clips_processed']}個のクリップの無音をカットして『{out_name}』を作成したワン！"
+            await broadcast_fn({"type": "DOG_ADVICE", "advice": msg})
+            await broadcast_fn({"type": "SUCCESS", "msg": f"CREATED {out_name}"})
+            return {"status": "success", "results": [res]}
+        else:
+            await broadcast_fn({"type": "DOG_ADVICE", "advice": f"ごめんワン、無音カットでエラーが出ちゃったワン: {res.get('msg')}"})
+            return res
+
+    # --- SPECIAL CASE 2: REAL-TIME SOUND TWEAK / HEAVY SNARE / FILTER ADJUST ---
+    if any(k in t_low for k in ["もっと重い", "音色に変えて", "音に変えて", "太くして", "フィルター開いて", "フィルター閉じて"]) and not any(
+        k in t_low for k in ["組んで", "作って", "1曲", "一曲"]
+    ):
+        active_team = await resolve_active_team(team_cars, keys, local_cfg)
+        worker_car = "red" if "red" in active_team else (next(iter(active_team.keys()), "tractor"))
+        await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": [worker_car]})
+        await broadcast_fn({
+            "type": "DOG_ADVICE",
+            "advice": f"お安い御用だワン！{CAR_DISPLAY_NAMES.get(worker_car, 'チーム')}、再生を止めずにリアルタイムで音色を重く・カッコよく調整してきてワン！🔥",
+        })
+        track_hint = "Drums"
+        sound_q = ""
+        if "スネア" in t_low or "snare" in t_low:
+            track_hint = "Drums"
+            sound_q = "Snare"
+        elif "キック" in t_low or "kick" in t_low:
+            track_hint = "Drums"
+            sound_q = "Kick"
+        elif "ベース" in t_low or "bass" in t_low:
+            track_hint = "Bass"
+
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            if "フィルター" in t_low or "filter" in t_low:
+                val = 0.72 if ("開" in t_low or "open" in t_low or "明る" in t_low) else 0.28
+                await client.post(
+                    "http://localhost:8005/api/v1/ableton/execute",
+                    json={
+                        "action": "set_parameter",
+                        "params": {
+                            "track_name": track_hint,
+                            "device_name": "",
+                            "parameter_name": "cutoff",
+                            "value": val,
+                        },
+                    },
+                )
+            else:
+                await client.post(
+                    "http://localhost:8005/api/v1/ableton/execute",
+                    json={
+                        "action": "swap_drum_or_sound",
+                        "params": {
+                            "track_name": track_hint,
+                            "sound_query": sound_q,
+                            "enhance_weight": True,
+                        },
+                    },
+                )
+
+        await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": []})
+        await broadcast_fn({
+            "type": "DOG_ADVICE",
+            "advice": "バッチリ調整したワン！Drum Bussとロー感を加えてグッと重厚にしたワン！聴いてみてワン！🐕✨",
+        })
+        await broadcast_fn({"type": "SUCCESS", "msg": "SOUND UPDATED LIVE"})
+        return {"status": "success", "results": [{"action": "live_sound_tweak"}]}
+
+    # --- MAIN FLOW: MULTI-AI TEAM COMPOSITION & ABLETON TRACK BUILDING ---
+    active_team = await resolve_active_team(team_cars, keys, local_cfg)
+    if not active_team:
+        msg = "使えるAIが見つからないワン！Config（緑の車）で契約しているAIのAPIキーを入力するか、ローカルAI（Ollama）を起動してほしいワン！"
+        await broadcast_fn({"type": "DOG_ADVICE", "advice": msg})
+        await broadcast_fn({"type": "ERROR", "msg": "NO ACTIVE AI CONFIGURED"})
+        return {"status": "error", "msg": msg}
+
+    lead_car_id = "yellow" if "yellow" in active_team else ("red" if "red" in active_team else next(iter(active_team.keys())))
+    lead_agent = active_team[lead_car_id]
+
+    installed_synths, synths_line = get_installed_synths_context()
+    habit_prompt = get_compact_habit_prompt()
+
+    team_desc = ", ".join(
+        f"{CAR_DISPLAY_NAMES.get(cid, cid)}({PROVIDER_LABELS.get(c['provider'], c['provider'])}:{c['model']})"
+        for cid, c in active_team.items()
+    )
+    await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": [lead_car_id]})
+    await broadcast_fn({
+        "type": "DOG_ADVICE",
+        "advice": f"よし、チーム出動だワン！参加メンバー: {team_desc}！まずは設計図を組むワン！がんばれ〜！🐾",
+    })
+    await broadcast_fn({"type": "STATUS", "msg": ">>> 🐶 JINBEI & TEAM: DESIGNING SONG BLUEPRINT..."})
+
+    # Step 1: Compact Blueprint Planning (Token-minimal JSON!)
+    planner_sys = (
+        "You are Jinbei's Chief Music Architect for Ableton Live. "
+        "Design a cohesive, concise JSON track plan for the user's request.\n"
+        f"Current Ableton State: BPM={current_bpm}, Key={current_key}.\n"
+        f"{synths_line}\n"
+        f"{habit_prompt}\n"
+        "RULES:\n"
+        "1. Output ONLY valid JSON. No markdown prose.\n"
+        "2. Keep bars=8 (32 beats) unless user asks for 4 bars (16 beats).\n"
+        "3. Choose 1 to 4 parts depending on the request (e.g., if user only asks for drums, 1 part 'drums'; "
+        "if bass riff, 1 part 'bass'; if a full song/beat/chill hiphop/film score, 3-4 parts: drums, bass, chords/strings, lead or sample_loop).\n"
+        "4. For 'instrument', pick an installed synth/device from Available Instruments (e.g. 'Drum Rack', 'Serum', 'Serum 2', 'Wavetable', 'Drift', 'Electric', 'Operator'), "
+        "and set 'patch_style' from ['drums_punch', 'reese_bass', 'sub_bass', 'chill_keys', 'dramatic_strings', 'lush_pad', 'synth_lead'].\n"
+        "5. Only include a part with type='sample_loop' if audio loop/Splice sample fits (e.g. chill hiphop loop, top loop, kick loop).\n"
+        "JSON SCHEMA:\n"
+        '{"bpm": 172, "key": "F Minor", "bars": 8, "chord_summary": "Fm7 - DbMaj7 - Bbm7 - C7", '
+        '"sections": ["Intro", "Main"], '
+        '"parts": ['
+        '{"part_id": "drums", "type": "midi", "track_name": "DnB Drums", "instrument": "Drum Rack", "patch_style": "drums_punch", "is_drum": true, "is_strings": false, "brief": "2-step punchy DnB kick(36), heavy snare(38) on beat 2 & 4, ghost snares, fast hats(42)"},'
+        '{"part_id": "bass", "type": "midi", "track_name": "Reese Bass", "instrument": "Serum", "patch_style": "reese_bass", "is_drum": false, "is_strings": false, "brief": "Dark sustaining Reese bassline following chord roots with movement"},'
+        '{"part_id": "sample", "type": "sample_loop", "track_name": "Splice Loop", "search_query": "chill lofi rhodes loop"}'
+        "]}"
+    )
+
+    try:
+        plan_raw = await call_llm_provider(
+            lead_agent["provider"],
+            lead_agent["model"],
+            planner_sys,
+            f"USER REQUEST: {prompt_text}",
+            keys,
+            local_cfg,
+            max_tokens=900,
+        )
+        plan = extract_json_object(plan_raw)
+    except Exception as plan_err:
+        print(f"⚠️ [TEAM PLANNER] Fallback blueprint triggered: {plan_err}")
+        is_dnb = any(k in t_low for k in ["ドラムンベース", "dnb", "リーズ", "reese"])
+        is_chill = any(k in t_low for k in ["chill", "hiphop", "ヒップホップ", "lo-fi", "lofi"])
+        is_score = any(k in t_low for k in ["劇伴", "ドラマ", "ストリングス", "strings", "オーケストラ"])
+        plan = {
+            "bpm": 172 if is_dnb else (84 if is_chill else (96 if is_score else current_bpm)),
+            "key": current_key or "C Minor",
+            "bars": 8,
+            "chord_summary": "i - VI - III - VII",
+            "parts": (
+                [
+                    {"part_id": "strings", "type": "midi", "track_name": "Cinematic Strings", "instrument": "Wavetable", "patch_style": "dramatic_strings", "is_drum": False, "is_strings": True, "brief": "Emotional dramatic strings with spiccato ostinato and soaring legato melody"},
+                ]
+                if is_score
+                else [
+                    {"part_id": "drums", "type": "midi", "track_name": "AI Drums", "instrument": "Drum Rack", "patch_style": "drums_punch", "is_drum": True, "is_strings": False, "brief": prompt_text},
+                    {"part_id": "bass", "type": "midi", "track_name": "AI Bass", "instrument": "Serum" if "Serum" in installed_synths else "Wavetable", "patch_style": "reese_bass" if is_dnb else "sub_bass", "is_drum": False, "is_strings": False, "brief": prompt_text},
+                    {"part_id": "chords", "type": "midi", "track_name": "AI Keys", "instrument": "Electric" if is_chill else "Wavetable", "patch_style": "chill_keys" if is_chill else "lush_pad", "is_drum": False, "is_strings": False, "brief": prompt_text},
+                ]
+            ),
+        }
+
+    target_bpm = float(plan.get("bpm") or current_bpm or 120.0)
+    target_key = str(plan.get("key") or current_key or "C Minor")
+    bars = max(4, min(16, int(plan.get("bars") or 8)))
+    clip_beats = float(bars * 4)
+    chord_summary = str(plan.get("chord_summary") or "")
+    parts: List[Dict[str, Any]] = plan.get("parts") or []
+    allowed_pcs = get_allowed_pitch_classes(target_key)
+
+    # Assign each part to the best available car!
+    active_car_ids = list(active_team.keys())
+
+    def pick_car_for_part(part: Dict[str, Any], idx: int) -> str:
+        p_type = part.get("type", "midi")
+        pid = (part.get("part_id") or "").lower()
+        if p_type == "sample_loop" and "tractor" in active_team:
+            return "tractor"
+        if (part.get("is_drum") or "drum" in pid or "bass" in pid) and "red" in active_team:
+            if "bass" in pid and "blue" in active_team and len(parts) > 2:
+                return "blue"
+            return "red"
+        if (part.get("is_strings") or "string" in pid) and "blue" in active_team:
+            return "blue"
+        if ("chord" in pid or "key" in pid or "melody" in pid) and "yellow" in active_team:
+            return "yellow"
+        return active_car_ids[idx % len(active_car_ids)]
+
+    part_assignments: List[Tuple[str, Dict[str, Any]]] = [
+        (pick_car_for_part(part, idx), part) for idx, part in enumerate(parts)
+    ]
+    working_cars = list(dict.fromkeys(cid for cid, _ in part_assignments))
+
+    # Broadcast all working cars so they vibrate simultaneously on Stage!
+    await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": working_cars})
+    car_names_jp = "・".join(CAR_DISPLAY_NAMES.get(c, c) for c in working_cars)
+    await broadcast_fn({
+        "type": "DOG_ADVICE",
+        "advice": f"設計図できたワン！（{target_key} / {int(target_bpm)} BPM / {chord_summary}）\n{car_names_jp}、一斉に作業スタートだワン！みんなファイトだワン！！📣🐕",
+    })
+    await broadcast_fn({
+        "type": "STATUS",
+        "msg": f">>> 🚗🚕 TEAM COMPOSING ({len(parts)} PARTS @ {int(target_bpm)} BPM)...",
+    })
+
+    # Load producer's learned velocity & micro-timing habits for automatic feel injection
+    from orchestration.als_engine import load_style_profile
+    digest = (load_style_profile().get("habit_digest") or {})
+    habit_vel = float(digest.get("avg_midi_velocity") or 90.0)
+    habit_swing = float(digest.get("micro_timing_feel_beats") or 0.012)
+
+    # Step 2: Parallel Part Generation across Active Cars!
+    async def compose_single_part(car_id: str, part: Dict[str, Any]) -> Dict[str, Any]:
+        agent = active_team[car_id]
+        car_jp = CAR_DISPLAY_NAMES.get(car_id, car_id)
+        prov_jp = PROVIDER_LABELS.get(agent["provider"], agent["provider"])
+
+        if part.get("type") == "sample_loop":
+            q = part.get("search_query") or prompt_text
+            await broadcast_fn({
+                "type": "DOG_ADVICE",
+                "advice": f"🚜 {car_jp}がSplice＆サンプルライブラリから『{q}』に合う音を探してるワン！いい音見つけてこいワン！",
+            })
+            sample_res = await hunt_sample(
+                query=q,
+                bpm=target_bpm,
+                key=target_key,
+                splice_token=keys.get("splice", ""),
+                freesound_key=keys.get("freesound", ""),
+                local_sample_path=local_cfg.get("sample_path", ""),
+            )
+            return {"car_id": car_id, "part": part, "sample_result": sample_res}
+
+        is_drum = bool(part.get("is_drum"))
+        is_strings = bool(part.get("is_strings")) or ("string" in (part.get("track_name") or "").lower())
+
+        if is_drum:
+            note_rule = (
+                "GM Drum Rack pitches ONLY: 36=Kick, 38=Snare, 39=Clap, 42=ClosedHat, 46=OpenHat, 49=Crash. "
+                f"Generate a full {bars}-bar ({int(clip_beats)} beats) groove."
+            )
+            schema_hint = '{"notes": [[36, 0.0, 0.25, 112], [42, 0.5, 0.2, 78], [38, 1.0, 0.25, 118]]}'
+        elif is_strings:
+            note_rule = (
+                f"Key={target_key} (allowed pitch classes mod 12: {allowed_pcs}). Total={int(clip_beats)} beats. "
+                "Include rich string voicings (C3=48 to C6=84) AND articulation tag per note from "
+                "['legato', 'sustain', 'spiccato', 'pizzicato', 'tremolo', 'marcato']."
+            )
+            schema_hint = (
+                '{"expression_arc": "cinematic_swell", '
+                '"notes": [{"pitch": 60, "time": 0.0, "duration": 2.0, "velocity": 86, "articulation": "legato"}]}'
+            )
+        else:
+            note_rule = (
+                f"Key={target_key} (ONLY use pitch classes mod 12: {allowed_pcs}). "
+                f"Chords: {chord_summary}. Total={int(clip_beats)} beats ({bars} bars). "
+                "Beat 0.0 is bar 1 beat 1; 4.0 is bar 2 beat 1."
+            )
+            schema_hint = (
+                '{"cutoff_norm": 0.42, "resonance_norm": 0.2, '
+                '"notes": [[36, 0.0, 1.75, 100], [36, 2.5, 1.25, 92]]}'
+            )
+
+        part_sys = (
+            f"You are {car_jp} ({prov_jp}), specialist composer in an Ableton AI Team.\n"
+            f"BPM={target_bpm}, Key={target_key}, Chords={chord_summary}.\n"
+            f"{note_rule}\n"
+            "Output ONLY compact valid JSON matching:\n"
+            f"{schema_hint}\n"
+            "Note array format: [pitch_int, start_beat_float, duration_beats_float, velocity_int]."
+        )
+        part_user = f"Track: {part.get('track_name')} | Instrument: {part.get('instrument')} | Brief: {part.get('brief')} | Request: {prompt_text}"
+
+        raw = await call_llm_provider(
+            agent["provider"],
+            agent["model"],
+            part_sys,
+            part_user,
+            keys,
+            local_cfg,
+            max_tokens=1600,
+        )
+        parsed = extract_json_object(raw)
+        raw_notes = parsed.get("notes") if isinstance(parsed, dict) else parsed
+
+        cleaned_notes: List[Dict[str, Any]] = []
+        vel_scale = habit_vel / 90.0
+        for item in (raw_notes or []):
+            if isinstance(item, list) and len(item) >= 3:
+                p_val = int(item[0])
+                t_val = float(item[1])
+                d_val = float(item[2])
+                v_val = int(item[3]) if len(item) > 3 else 90
+                art_val = ""
+            elif isinstance(item, dict):
+                p_val = int(item.get("pitch", 60))
+                t_val = float(item.get("time", item.get("start_time", item.get("start", 0.0))))
+                d_val = float(item.get("duration", 0.5))
+                v_val = int(item.get("velocity", 90))
+                art_val = str(item.get("articulation", ""))
+            else:
+                continue
+
+            if t_val < 0 or t_val >= clip_beats:
+                continue
+            p_val = snap_pitch_to_scale(p_val, allowed_pcs, is_drum=is_drum)
+            # Apply subtle producer micro-timing habit on off-beats
+            if t_val > 0.05 and (t_val * 2) % 1.0 != 0:
+                t_val = max(0.0, t_val + random.uniform(-habit_swing * 0.5, habit_swing))
+            v_adj = max(20, min(126, int(round(v_val * vel_scale))))
+            note_dict: Dict[str, Any] = {
+                "pitch": p_val,
+                "time": round(t_val, 4),
+                "duration": round(max(0.08, min(clip_beats - t_val, d_val)), 4),
+                "velocity": v_adj,
+                "muted": False,
+            }
+            if art_val:
+                note_dict["articulation"] = art_val
+            cleaned_notes.append(note_dict)
+
+        return {
+            "car_id": car_id,
+            "part": part,
+            "notes": cleaned_notes,
+            "synth_tweaks": parsed if isinstance(parsed, dict) else {},
+            "is_strings": is_strings,
+            "is_drum": is_drum,
+        }
+
+    # Cheer halfway while tasks run in parallel!
+    async def cheer_loop(stop_event: asyncio.Event):
+        cheers = [
+            "いい連携だワン！みんなリズムとコードをしっかり合わせてるワン！🐾✨",
+            "シンセの音色ツマミもリアルタイムで仕込み中だワン！がんばれ〜！🎛️🔥",
+            "あなたの過去のクセ（ベロシティ＆ノリ感）もバッチリ反映してるワン！🐕🎵",
+        ]
+        idx = 0
+        while not stop_event.is_set():
+            await asyncio.sleep(3.2)
+            if stop_event.is_set():
+                break
+            await broadcast_fn({"type": "DOG_ADVICE", "advice": cheers[idx % len(cheers)]})
+            idx += 1
+
+    stop_cheer = asyncio.Event()
+    cheer_task = asyncio.create_task(cheer_loop(stop_cheer))
+    try:
+        composed_results = await asyncio.gather(
+            *(compose_single_part(cid, prt) for cid, prt in part_assignments),
+            return_exceptions=True,
+        )
+    finally:
+        stop_cheer.set()
+        cheer_task.cancel()
+
+    # Step 3: Sequential Ableton Execution via Bridge (Safe & Ordered!)
+    executed_summaries: List[str] = []
+    remaining_cars = list(working_cars)
+
+    async with httpx.AsyncClient(timeout=40.0) as bridge:
+        # Sync BPM if blueprint changed it significantly
+        if abs(target_bpm - current_bpm) >= 1.0:
+            await bridge.post(
+                "http://localhost:8005/api/v1/ableton/execute",
+                json={"action": "set_bpm", "params": {"bpm": target_bpm}},
+            )
+            await broadcast_fn({"type": "BPM", "value": int(round(target_bpm))})
+
+        for res in composed_results:
+            if isinstance(res, Exception):
+                print(f"⚠️ [TEAM PART ERROR] {res}")
+                continue
+
+            cid = res["car_id"]
+            part = res["part"]
+            car_jp = CAR_DISPLAY_NAMES.get(cid, cid)
+
+            # Case A: Audio Sample Loop (Splice / Local / Freesound)
+            if "sample_result" in res:
+                s_res = res["sample_result"]
+                if s_res.get("status") == "success":
+                    await bridge.post(
+                        "http://localhost:8005/api/v1/ableton/execute",
+                        json={
+                            "action": "import_audio_loop",
+                            "params": {
+                                "file_path": s_res["local_path"],
+                                "track_name": part.get("track_name", "Splice Loop"),
+                                "color_index": 60,
+                            },
+                        },
+                    )
+                    await broadcast_fn({
+                        "type": "SAMPLE_GENERATED",
+                        "file": s_res["public_url"],
+                        "prompt": part.get("search_query", "Sample Loop"),
+                        "bpm": target_bpm,
+                        "key": target_key,
+                    })
+                    executed_summaries.append(f"{part.get('track_name')} ({s_res['source']})")
+                if cid in remaining_cars:
+                    remaining_cars.remove(cid)
+                    await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": list(remaining_cars)})
+                continue
+
+            # Case B: MIDI + Soft Synth + Patch Recipe + Articulation
+            notes = res.get("notes") or []
+            if not notes:
+                continue
+
+            inst_name = part.get("instrument") or "Wavetable"
+            recipe = get_patch_recipe(part.get("patch_style") or "")
+            dev_params = list(recipe.get("device_parameters") or [])
+            tweaks = res.get("synth_tweaks") or {}
+            if isinstance(tweaks.get("cutoff_norm"), (int, float)):
+                dev_params.append({"parameter_name": "cutoff", "value": float(tweaks["cutoff_norm"]), "normalized": True})
+            if isinstance(tweaks.get("resonance_norm"), (int, float)):
+                dev_params.append({"parameter_name": "resonance", "value": float(tweaks["resonance_norm"]), "normalized": True})
+
+            # Strings Articulation (Keyswitches + Legato Overlap + CC1/CC11 MIDI Export!)
+            if res.get("is_strings"):
+                is_3rd_party_orch = inst_name not in ("Wavetable", "Drift", "Operator", "Analog", "Simpler", "Electric")
+                notes, cc_midi_url = apply_strings_articulation_and_export_cc_midi(
+                    notes,
+                    bpm=target_bpm,
+                    clip_length_beats=clip_beats,
+                    include_keyswitches=is_3rd_party_orch,
+                    expression_arc=str(tweaks.get("expression_arc") or "cinematic_swell"),
+                )
+                await broadcast_fn({
+                    "type": "SAMPLE_GENERATED",
+                    "file": cc_midi_url,
+                    "prompt": f"{part.get('track_name')} (CC1/CC11 Expressive MIDI)",
+                    "isMidi": True,
+                })
+
+            await broadcast_fn({
+                "type": "STATUS",
+                "msg": f">>> {car_jp}: WRITING '{part.get('track_name')}' ({inst_name})...",
+            })
+
+            b_resp = await bridge.post(
+                "http://localhost:8005/api/v1/ableton/execute",
+                json={
+                    "action": "build_midi_part",
+                    "params": {
+                        "track_name": part.get("track_name", "AI Track"),
+                        "instrument_name": inst_name,
+                        "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
+                        "color_index": recipe.get("color_index", 11),
+                        "volume_db": recipe.get("volume_db", -6.5),
+                        "device_parameters": dev_params,
+                        "fx_chain": recipe.get("fx_chain", []),
+                        "clip_name": f"{part.get('track_name', 'Part')} ({target_key})",
+                        "clip_length_beats": clip_beats,
+                        "notes": notes,
+                        "fire_clip": True,
+                    },
+                },
+            )
+            b_json = b_resp.json()
+            if b_json.get("status") == "success":
+                used_inst = (b_json.get("data") or {}).get("instrument") or inst_name
+                executed_summaries.append(f"『{part.get('track_name')}』({used_inst}: {len(notes)}音)")
+
+            if cid in remaining_cars:
+                remaining_cars.remove(cid)
+                await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": list(remaining_cars)})
+
+        # Start Ableton transport if tracks were written so producer hears it right away!
+        if executed_summaries:
+            await bridge.post("http://localhost:8005/api/v1/ableton/execute", json={"action": "play"})
+
+    await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": []})
+
+    if executed_summaries:
+        summary_txt = "、".join(executed_summaries)
+        final_msg = f"お待たせだワン！！みんな最高の仕事をしたワン！🎉\nAbletonに {summary_txt} を構築して再生したワン！さらに「もっと重いスネアにして」とか何でも指示してワン！"
+        await broadcast_fn({"type": "DOG_ADVICE", "advice": final_msg})
+        await broadcast_fn({"type": "SUCCESS", "msg": "TEAM COMPOSITION COMPLETE!"})
+        return {"status": "success", "results": [{"action": "team_compose", "tracks": executed_summaries}]}
+    else:
+        err_msg = "うぅ…Abletonへの書き込みがうまくいかなかったワン。Abletonが起動していてRemote Script（AbletonJS）が繋がっているか確認してほしいワン！"
+        await broadcast_fn({"type": "DOG_ADVICE", "advice": err_msg})
+        await broadcast_fn({"type": "ERROR", "msg": "ABLETON WRITE FAILED"})
+        return {"status": "error", "msg": err_msg}

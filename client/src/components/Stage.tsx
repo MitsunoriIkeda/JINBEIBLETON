@@ -3,13 +3,14 @@ import React, { useState, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { eventBus, EVENTS } from '../utils/EventBus';
 import { useAppState } from '../hooks/useAppState';
-
+import type { CarAgentConfig } from '../hooks/useAppState';
 
 interface StageProps {
     voiceText: string | null;
     setVoiceText: (val: string | null) => void;
     setIsSuccess: (val: boolean) => void;
     activeModule: string | null;
+    teamActiveCars: string[];
     isListening: boolean;
     isGenerating: boolean;
     isMixing: boolean;
@@ -27,46 +28,77 @@ interface StageProps {
     currentBpm: number;
     handleCancelAll: () => void;
     onOpenConfig: () => void;
+    onOpenCarConfig: (carId: 'red' | 'yellow' | 'blue' | 'tractor') => void;
 }
 
 export const Stage: React.FC<StageProps> = ({
-    activeModule, isListening, isGenerating, isMixing, activeVoiceMode,
+    activeModule, teamActiveCars, isListening, isGenerating: _isGenerating, isMixing,
     latestSample, latestMidi, isPoofing,
     isPreviewPlaying, setIsPreviewPlaying, previewAudioRef,
     activateModule, triggerShortVibration,
     isBgmPlaying, toggleBgm, currentBpm,
-    handleCancelAll, onOpenConfig
+    handleCancelAll, onOpenConfig, onOpenCarConfig
 }) => {
-    const { statusMessage, setCurrentMode, midiLearningModule, setMidiLearningModule, setStatusMessage } = useAppState();
+    const {
+        setCurrentMode,
+        midiLearningModule,
+        setMidiLearningModule,
+        setStatusMessage,
+        teamCars,
+        geminiApiKey,
+        openaiApiKey,
+        claudeApiKey,
+        deepseekApiKey,
+    } = useAppState();
     const [hoveredModule, setHoveredModule] = useState<string | null>(null);
     const [pressingModule, setPressingModule] = useState<string | null>(null);
 
+    const isCarReady = (cfg: CarAgentConfig) => {
+        if (!cfg || !cfg.enabled) return false;
+        if (cfg.provider === 'cloud_gemini') return Boolean(geminiApiKey.trim());
+        if (cfg.provider === 'cloud_openai') return Boolean(openaiApiKey.trim());
+        if (cfg.provider === 'cloud_claude') return Boolean(claudeApiKey.trim());
+        if (cfg.provider === 'cloud_deepseek') return Boolean(deepseekApiKey.trim());
+        if (cfg.provider === 'local_ollama') return true;
+        return false;
+    };
+
+    const formatCarLabel = (prefix: string, carId: 'red' | 'yellow' | 'blue' | 'tractor') => {
+        const cfg = teamCars[carId];
+        if (!cfg) return prefix;
+        const ready = isCarReady(cfg);
+        const working = teamActiveCars.includes(carId);
+        const stateTag = working ? '🔥 WORKING!' : (ready ? '🟢 READY' : '⚪ NO KEY');
+        return `${prefix}: ${cfg.model.toUpperCase()} [${stateTag}]`;
+    };
+
     const MODULE_LABELS: Record<string, string> = {
-        'yellow': 'SAMPLE GENERATE',
-        'red': 'MIDI GENERATE',
-        'blue': 'HUMMING',
-        'green': 'CONFIG',
-        'fast': 'CHORD-TO-MELODY',
-        'tractor': 'LEARNING',
-        'pink': 'CANCEL',
-        'p-green': 'SYNC',
-        'dog': 'JINBEI ADVISOR',
-        'sign': 'FULLSCREEN',
-        'cassette': 'PREVIEW',
-        'midi-key': 'DOWNLOAD',
-        'title': ''
+        'title': isListening ? '🎙 LISTENING... (CLICK TO EXECUTE)' : '🎙 MAIN MIC (COMMAND JINBEI & AI TEAM)',
+        'red': formatCarLabel('🚗 RED AI', 'red'),
+        'yellow': formatCarLabel('🚕 YELLOW AI', 'yellow'),
+        'blue': formatCarLabel('🚙 BLUE AI', 'blue'),
+        'tractor': formatCarLabel('🚜 TRACTOR AI', 'tractor'),
+        'green': '⚙️ TEAM & API CONFIG',
+        'fast': '🎹 CHORD-TO-MELODY',
+        'pink': '🛑 CANCEL ALL',
+        'p-green': '🔄 ABLETON SYNC',
+        'dog': '🐶 JINBEI COMMANDER & ADVISOR',
+        'sign': '⛶ FULLSCREEN',
+        'cassette': '▶️ PREVIEW / DRAG LOOP',
+        'midi-key': '🎹 DOWNLOAD / DRAG MIDI',
     };
 
     const MODULE_POSITIONS: Record<string, { top: string, left: string }> = {
-        'yellow': { top: '56%', left: '22.5%' },
-        'red': { top: '56%', left: '73%' }, /* Shifted left to prevent clipping */
-        'blue': { top: '56%', left: '47%' },
+        'title': { top: '24%', left: '34%' },
+        'yellow': { top: '56%', left: '16%' },
+        'red': { top: '56%', left: '63%' },
+        'blue': { top: '56%', left: '42%' },
         'green': { top: '44%', left: '31.2%' },
-        'fast': { top: '50%', left: '75%' }, /* Further left from 82% */
+        'fast': { top: '50%', left: '75%' },
         'tractor': { top: '41%', left: '9%' },
-        'pink': { top: '18%', left: '80%' }, /* Shifted left */
+        'pink': { top: '18%', left: '80%' },
         'p-green': { top: '17%', left: '14%' },
-        'dog': { top: '56%', left: '73%' }, /* Shifted left */
+        'dog': { top: '54%', left: '68%' },
         'sign': { top: '42%', left: '72%' },
         'cassette': { top: '48%', left: '33%' },
         'midi-key': { top: '48%', left: '48%' }
@@ -107,14 +139,20 @@ export const Stage: React.FC<StageProps> = ({
         setHoveredModule(null);
     };
 
-    const bgmBeatDuration = 60 / 160; 
+    const bgmBeatDuration = 60 / 160;
     const mixBeatDuration = 60 / currentBpm;
     const currentDuration = isMixing ? (mixBeatDuration * 2) : (bgmBeatDuration * 2);
 
-    // Helper for module classes
+    // Working AI cars vibrate & glow strictly when they are actively working!
     const getModuleClass = (id: string, baseClass: string = '') => {
+        const isCarWorking = teamActiveCars.includes(id);
         let cls = `full-layer no-click hover-expand ${baseClass}`;
-        if (activeModule === id) cls += ' vibrate-engine';
+        if (activeModule === id || isCarWorking || (id === 'tractor' && isMixing)) {
+            cls += ' vibrate-engine';
+        }
+        if (isCarWorking) {
+            cls += ' generating-glow';
+        }
         if (pressingModule === id) cls += ' midi-learning-press';
         if (midiLearningModule === id) cls += ' midi-learning-active';
         return cls;
@@ -136,18 +174,6 @@ export const Stage: React.FC<StageProps> = ({
         };
     };
 
-    const shouldVibrateAll = isGenerating && (
-        (statusMessage.toUpperCase().includes("ANALYZING") && !statusMessage.toUpperCase().includes("COMMAND")) || 
-        statusMessage.toUpperCase().includes("COMPOSING") || 
-        statusMessage.toUpperCase().includes("MIDI") || 
-        statusMessage.toUpperCase().includes("SCANNING") ||
-        statusMessage.toUpperCase().includes("AUDIT") ||
-        statusMessage.toUpperCase().includes("WORKING") ||
-        isMixing
-    );
-    
-    // --- MIX METER COMPONENT REMOVED FROM STAGE (NOW IN CONSOLE) ---
-
     const handleDragStart = (e: React.DragEvent, filePath: string) => {
         e.preventDefault();
         if ((window as any).require) {
@@ -160,9 +186,11 @@ export const Stage: React.FC<StageProps> = ({
         }
     };
 
+    const isJinbeiCheering = teamActiveCars.length > 0;
+
     return (
         <>
-            {/* --- FLOATING LABELS (FIXED PER BUTTON) --- */}
+            {/* --- FLOATING LABELS --- */}
             <AnimatePresence>
                 {hoveredModule && MODULE_LABELS[hoveredModule] && MODULE_POSITIONS[hoveredModule] && (
                     <motion.div 
@@ -183,23 +211,18 @@ export const Stage: React.FC<StageProps> = ({
             <img 
                 src="./assets/bg-2.png" 
                 className="full-layer" 
-                style={{ zIndex: 1, pointerEvents: (midiLearningModule || activeModule === 'tractor') ? 'auto' : 'none' }} 
+                style={{ zIndex: 1, pointerEvents: midiLearningModule ? 'auto' : 'none' }} 
                 alt="Background" 
                 onClick={() => {
                     if (midiLearningModule) {
                         setMidiLearningModule(null);
-                        setCurrentMode('control');
+                        setCurrentMode('team');
                         setStatusMessage("LEARNING CANCELLED");
                     }
                 }}
             />
 
-            {/* Speech bubble moved to App.tsx for top-level rendering */}
-
-            {/* --- VISUALS --- */}
-            <motion.img src="./assets/car-yellow.png" className={`full-layer no-click hover-expand ${activeModule === 'yellow' ? 'vibrate-engine' : ''} ${isListening && activeModule === 'yellow' ? 'generating-glow' : ''}`} style={getModuleStyle('yellow', 21)} />
-            
-            {/* --- USER-PROVIDED CASSETTE (FULL LAYER) --- */}
+            {/* --- CASSETTE PREVIEW / DRAG --- */}
             <AnimatePresence>
                 {latestSample && (
                     <motion.div 
@@ -241,7 +264,7 @@ export const Stage: React.FC<StageProps> = ({
                 )}
             </AnimatePresence>
 
-            {/* --- MIDI TRANSCRIPTION RESULT ICON --- */}
+            {/* --- MIDI RESULT ICON --- */}
             <AnimatePresence>
                 {latestMidi && (
                     <motion.div 
@@ -258,7 +281,7 @@ export const Stage: React.FC<StageProps> = ({
                                 onClick={() => {
                                     const link = document.createElement('a');
                                     link.href = latestMidi.file;
-                                    link.download = `transcribed_${Date.now()}.mid`;
+                                    link.download = `jinbei_${Date.now()}.mid`;
                                     link.click();
                                 }}
                                 onMouseEnter={() => setHoveredModule('midi-key')}
@@ -274,33 +297,44 @@ export const Stage: React.FC<StageProps> = ({
                 )}
             </AnimatePresence>
 
-            <motion.img src="./assets/car-yellow.png" className={getModuleClass('yellow', `${isListening && activeVoiceMode === 'sampler' ? 'mic-active generating-glow' : ''} ${shouldVibrateAll ? 'vibrate-engine' : ''}`)} style={getModuleStyle('yellow', 21)} />
-            <motion.img src="./assets/car-red.png" className={getModuleClass('red', `${isListening && activeVoiceMode === 'midi' ? 'mic-active generating-glow' : ''} ${shouldVibrateAll ? 'vibrate-engine' : ''}`)} style={getModuleStyle('red', 22)} />
-            <motion.img src="./assets/car-blue.png" className={getModuleClass('blue', `${isListening && activeVoiceMode === 'humming' ? 'mic-active generating-glow' : ''} ${shouldVibrateAll ? 'vibrate-engine' : ''}`)} style={getModuleStyle('blue', 23)} />
-            <motion.img src="./assets/car-green.png" className={getModuleClass('green', `${shouldVibrateAll ? 'vibrate-engine' : ''}`)} style={getModuleStyle('green', 24)} />
+            {/* --- AI TEAM VEHICLES (Vibrate individually when working!) --- */}
+            <motion.img src="./assets/car-yellow.png" className={getModuleClass('yellow')} style={getModuleStyle('yellow', 21)} />
+            <motion.img src="./assets/car-red.png" className={getModuleClass('red')} style={getModuleStyle('red', 22)} />
+            <motion.img src="./assets/car-blue.png" className={getModuleClass('blue')} style={getModuleStyle('blue', 23)} />
+            <motion.img src="./assets/car-green.png" className={getModuleClass('green')} style={getModuleStyle('green', 24)} />
+            <motion.img src="./assets/tractor.png" className={getModuleClass('tractor')} style={getModuleStyle('tractor', 25)} />
 
-            <motion.img src="./assets/tractor.png" className={getModuleClass('tractor', `${shouldVibrateAll ? 'vibrate-engine' : ''}`)} style={getModuleStyle('tractor', 25)} />
             <motion.img src="./assets/signboard-yellow.png" className={getModuleClass('sign')} style={getModuleStyle('sign', 26)} />
-            <motion.img src="./assets/title.png" className={getModuleClass('title', `${(isListening && activeVoiceMode === 'control') ? 'mic-active generating-glow' : ''}`)} alt="Title" style={getModuleStyle('title', 20)} />
+
+            {/* --- TOP 'エイブルトン' BUTTON = UNIFIED MAIN MIC --- */}
+            <motion.img
+                src="./assets/title.png"
+                className={getModuleClass('title', isListening ? 'mic-active generating-glow' : '')}
+                alt="Main Mic Title"
+                style={getModuleStyle('title', 20)}
+            />
+
             <motion.img src="./assets/plane-pink.png" className={getModuleClass('pink')} style={getModuleStyle('pink', 30)} animate={{ y: [0, -10, 0] }} transition={{ duration: 4.5, repeat: Infinity, ease: "easeInOut" }} />
             <motion.img src="./assets/plane-green.png" className={getModuleClass('p-green')} style={getModuleStyle('p-green', 31)} animate={{ y: [0, -5, 0] }} transition={{ duration: 4, repeat: Infinity, ease: "easeInOut" }} />
             
+            {/* --- JINBEI (COMMANDER & CHEERLEADER) --- */}
             <motion.img 
-                key={isMixing ? `dog-mix-${currentBpm}` : `dog-bgm`}
+                key={isJinbeiCheering ? 'dog-cheering' : (isMixing ? `dog-mix-${currentBpm}` : `dog-bgm`)}
                 src="./assets/dog.png" 
                 className={getModuleClass('dog')} 
                 style={{ ...getModuleStyle('dog', 85), transformOrigin: 'calc(76.5% - 20px) 67.5%' }} 
-                animate={isBgmPlaying ? { 
-                    rotate: isMixing ? [-12, 12, -12] : [-8, 8, -8],
-                    scaleY: [1, 1.05, 1],
-                    y: [0, -8, -0]
+                animate={(isBgmPlaying || isJinbeiCheering) ? { 
+                    rotate: isJinbeiCheering ? [-11, 11, -11] : (isMixing ? [-12, 12, -12] : [-8, 8, -8]),
+                    scaleY: [1, 1.07, 1],
+                    y: isJinbeiCheering ? [0, -11, 0] : [0, -8, 0]
                 } : { rotate: 0, scaleY: 1, y: 0 }}
-                transition={isBgmPlaying ? { 
-                    duration: currentDuration, 
+                transition={(isBgmPlaying || isJinbeiCheering) ? { 
+                    duration: isJinbeiCheering ? 0.45 : currentDuration, 
                     repeat: Infinity, 
                     ease: "easeInOut" 
                 } : { duration: 0.5 }} 
             />
+
             <motion.img 
                 key={isMixing ? `start-mix-${currentBpm}` : `start-bgm`}
                 src="./assets/start.png" 
@@ -313,26 +347,36 @@ export const Stage: React.FC<StageProps> = ({
                     ease: isBgmPlaying ? "linear" : "easeInOut" 
                 }} 
             />
-            <motion.img src="./assets/car-fast.png" className={`full-layer no-click hover-expand ${shouldVibrateAll ? 'vibrate-engine' : ''}`} style={getModuleStyle('fast', 80)} />
+            <motion.img src="./assets/car-fast.png" className={getModuleClass('fast')} style={getModuleStyle('fast', 80)} />
 
             {/* --- PRECISION HITBOXES --- */}
+            {/* Cars open AI Team Config focused on that vehicle so user can inspect/swap AI models */}
             <div className="hitbox hitbox-yellow" 
                 onMouseEnter={() => setHoveredModule('yellow')} 
                 onPointerLeave={handlePointerLeave} 
                 onPointerDown={() => handlePointerDown('yellow')}
-                onPointerUp={() => handlePointerUp('yellow', () => { setCurrentMode('sampler'); activateModule('yellow'); eventBus.emit(EVENTS.TRIGGER_VOICE, 'sampler'); })}></div>
+                onPointerUp={() => handlePointerUp('yellow', () => {
+                    triggerShortVibration('yellow', 220);
+                    onOpenCarConfig('yellow');
+                })}></div>
             
             <div className="hitbox hitbox-red" 
                 onMouseEnter={() => setHoveredModule('red')} 
                 onPointerLeave={handlePointerLeave} 
                 onPointerDown={() => handlePointerDown('red')}
-                onPointerUp={() => handlePointerUp('red', () => { setCurrentMode('midi'); activateModule('red'); eventBus.emit(EVENTS.TRIGGER_VOICE, 'midi'); })}></div>
+                onPointerUp={() => handlePointerUp('red', () => {
+                    triggerShortVibration('red', 220);
+                    onOpenCarConfig('red');
+                })}></div>
             
             <div className="hitbox hitbox-blue" 
                 onMouseEnter={() => setHoveredModule('blue')} 
                 onPointerLeave={handlePointerLeave} 
                 onPointerDown={() => handlePointerDown('blue')}
-                onPointerUp={() => handlePointerUp('blue', () => { activateModule('blue'); eventBus.emit(EVENTS.TRIGGER_HUMMING); })}></div>
+                onPointerUp={() => handlePointerUp('blue', () => {
+                    triggerShortVibration('blue', 220);
+                    onOpenCarConfig('blue');
+                })}></div>
 
             <div className="hitbox hitbox-green" 
                 onMouseEnter={() => setHoveredModule('green')} 
@@ -349,15 +393,13 @@ export const Stage: React.FC<StageProps> = ({
                 onPointerDown={() => handlePointerDown('fast')}
                 onPointerUp={() => handlePointerUp('fast', () => { activateModule('fast'); eventBus.emit(EVENTS.TRIGGER_CHORD_MELODY); })}></div>
 
-            
             <div className="hitbox hitbox-tractor" 
                 onMouseEnter={() => setHoveredModule('tractor')} 
                 onPointerLeave={handlePointerLeave} 
                 onPointerDown={() => handlePointerDown('tractor')}
                 onPointerUp={() => handlePointerUp('tractor', () => { 
-                    activateModule('tractor'); 
-                    setCurrentMode('learning');
-                    eventBus.emit(EVENTS.TRIGGER_VOICE, 'learning'); 
+                    triggerShortVibration('tractor', 220);
+                    onOpenCarConfig('tractor');
                 })}></div>
             
             <div className="hitbox hitbox-plane-pink" 
@@ -385,11 +427,16 @@ export const Stage: React.FC<StageProps> = ({
                     eventBus.emit(EVENTS.TRIGGER_VOICE, 'advisor'); 
                 })}></div>
             
+            {/* UNIFIED TOP 'エイブルトン' BUTTON -> GLOBAL MAIN MIC FOR JINBEI & AI TEAM */}
             <div className="hitbox hitbox-title" 
                 onMouseEnter={() => setHoveredModule('title')} 
                 onPointerLeave={handlePointerLeave} 
                 onPointerDown={() => handlePointerDown('title')}
-                onPointerUp={() => handlePointerUp('title', () => { setCurrentMode('control'); activateModule('title'); eventBus.emit(EVENTS.TRIGGER_VOICE, 'control'); })}></div>
+                onPointerUp={() => handlePointerUp('title', () => {
+                    setCurrentMode('team');
+                    activateModule('title');
+                    eventBus.emit(EVENTS.TRIGGER_VOICE, 'team');
+                })}></div>
             
             <div className="hitbox hitbox-sign-yellow" 
                 onMouseEnter={() => setHoveredModule('sign')} 

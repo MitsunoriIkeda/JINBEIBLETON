@@ -1,23 +1,35 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
+export type TeamProvider = 'cloud_openai' | 'cloud_gemini' | 'cloud_claude' | 'cloud_deepseek' | 'local_ollama';
+
+export interface CarAgentConfig {
+    provider: TeamProvider;
+    model: string;
+    role: string;
+    enabled: boolean;
+}
+
+export type TeamCarsMap = Record<'red' | 'yellow' | 'blue' | 'tractor', CarAgentConfig>;
+
 interface AppState {
-    // Global Context
+    // Session State
     currentBpm: number;
     currentKey: string;
     currentTime: string;
-    
-    // UI State
     isMicActive: boolean;
     isBgmPlaying: boolean;
     isFullscreen: boolean;
     statusMessage: string;
-    
-    // AI Configuration
+
+    // AI Configuration & API Keys
     geminiApiKey: string;
     openaiApiKey: string;
     claudeApiKey: string;
+    deepseekApiKey: string;
     hfToken: string;
+    spliceToken: string;
+
     voiceEngine: 'local_ollama' | 'cloud_gemini' | 'cloud_openai' | 'cloud_claude';
     sampleEngine: 'local_mlx' | 'cloud_lyria';
     transcriptionEngine: 'mt3' | 'giantmidi-piano' | 'muscriptor';
@@ -25,16 +37,23 @@ interface AppState {
     ollamaModel: string;
     localAiProvider: 'ollama' | 'lm-studio' | 'custom';
     localAiBaseUrl: string;
-    currentMode: 'control' | 'sampler' | 'midi' | 'advisor' | 'learning';
-    
+    currentMode: 'team' | 'control' | 'sampler' | 'midi' | 'advisor' | 'learning';
+
+    // Multi-AI Car Team Roster
+    teamCars: TeamCarsMap;
+
     // Sample Search Config
     sampleSearchEngineType: 'freesound' | 'local' | 'splice_mcp';
     freesoundApiKey: string;
     localSamplePath: string;
-    
+
     language: 'ja-JP' | 'en-US';
     micDeviceId: string;
-    
+
+    // MIDI Mapping State
+    midiMappings: Record<string, number>;
+    midiLearningModule: string | null;
+
     // Actions
     setLanguage: (lang: 'ja-JP' | 'en-US') => void;
     setBpm: (bpm: number) => void;
@@ -47,7 +66,9 @@ interface AppState {
     setGeminiApiKey: (key: string) => void;
     setOpenaiApiKey: (key: string) => void;
     setClaudeApiKey: (key: string) => void;
+    setDeepseekApiKey: (key: string) => void;
     setHfToken: (token: string) => void;
+    setSpliceToken: (token: string) => void;
     setVoiceEngine: (engine: 'local_ollama' | 'cloud_gemini' | 'cloud_openai' | 'cloud_claude') => void;
     setSampleEngine: (engine: 'local_mlx' | 'cloud_lyria') => void;
     setTranscriptionEngine: (engine: 'mt3' | 'giantmidi-piano' | 'muscriptor') => void;
@@ -55,19 +76,43 @@ interface AppState {
     setOllamaModel: (model: string) => void;
     setLocalAiProvider: (provider: 'ollama' | 'lm-studio' | 'custom') => void;
     setLocalAiBaseUrl: (url: string) => void;
-    setCurrentMode: (mode: 'control' | 'sampler' | 'midi' | 'advisor' | 'learning') => void;
+    setCurrentMode: (mode: 'team' | 'control' | 'sampler' | 'midi' | 'advisor' | 'learning') => void;
+    setCarConfig: (carId: 'red' | 'yellow' | 'blue' | 'tractor', patch: Partial<CarAgentConfig>) => void;
 
     setSampleSearchEngineType: (type: 'freesound' | 'local' | 'splice_mcp') => void;
     setFreesoundApiKey: (key: string) => void;
     setLocalSamplePath: (path: string) => void;
     setMicDeviceId: (id: string) => void;
-    
-    // MIDI Mappings
-    midiMappings: Record<string, number>;
-    midiLearningModule: string | null;
     setMidiMapping: (moduleId: string, note: number) => void;
     setMidiLearningModule: (moduleId: string | null) => void;
 }
+
+const DEFAULT_TEAM_CARS: TeamCarsMap = {
+    red: {
+        provider: 'cloud_openai',
+        model: 'gpt-6-3-astra',
+        role: 'DRUMS & RIFF',
+        enabled: true,
+    },
+    yellow: {
+        provider: 'cloud_gemini',
+        model: 'gemini-3-flash-preview',
+        role: 'CHORDS & ARRANGE',
+        enabled: true,
+    },
+    blue: {
+        provider: 'cloud_claude',
+        model: 'claude-sonnet-5-6',
+        role: 'SYNTH & STRINGS',
+        enabled: true,
+    },
+    tractor: {
+        provider: 'local_ollama',
+        model: 'gemma4:latest',
+        role: 'SAMPLES & LEARN',
+        enabled: true,
+    },
+};
 
 export const useAppState = create<AppState>()(
     persist(
@@ -82,7 +127,9 @@ export const useAppState = create<AppState>()(
             geminiApiKey: '',
             openaiApiKey: '',
             claudeApiKey: '',
+            deepseekApiKey: '',
             hfToken: '',
+            spliceToken: '',
             voiceEngine: 'local_ollama',
 
             sampleEngine: 'cloud_lyria',
@@ -91,17 +138,19 @@ export const useAppState = create<AppState>()(
             ollamaModel: 'gemma4:latest',
             localAiProvider: 'ollama',
             localAiBaseUrl: 'http://localhost:11434',
-            currentMode: 'control',
-            
+            currentMode: 'team',
+
+            teamCars: DEFAULT_TEAM_CARS,
+
             sampleSearchEngineType: 'freesound',
             freesoundApiKey: '',
             localSamplePath: '',
-            
+
             midiMappings: {},
             midiLearningModule: null,
             language: 'ja-JP',
             micDeviceId: 'default',
-            
+
             setLanguage: (lang) => set({ language: lang }),
             setBpm: (bpm) => set({ currentBpm: bpm }),
             setKey: (key) => set({ currentKey: key }),
@@ -113,7 +162,9 @@ export const useAppState = create<AppState>()(
             setGeminiApiKey: (key) => set({ geminiApiKey: key }),
             setOpenaiApiKey: (key) => set({ openaiApiKey: key }),
             setClaudeApiKey: (key) => set({ claudeApiKey: key }),
+            setDeepseekApiKey: (key) => set({ deepseekApiKey: key }),
             setHfToken: (token) => set({ hfToken: token }),
+            setSpliceToken: (token) => set({ spliceToken: token }),
             setVoiceEngine: (engine) => set({ voiceEngine: engine }),
 
             setSampleEngine: (engine) => set({ sampleEngine: engine }),
@@ -123,39 +174,46 @@ export const useAppState = create<AppState>()(
             setLocalAiProvider: (provider) => set({ localAiProvider: provider }),
             setLocalAiBaseUrl: (url) => set({ localAiBaseUrl: url }),
             setCurrentMode: (mode) => set({ currentMode: mode }),
+            setCarConfig: (carId, patch) => set((state) => ({
+                teamCars: {
+                    ...state.teamCars,
+                    [carId]: {
+                        ...state.teamCars[carId],
+                        ...patch,
+                    },
+                },
+            })),
             setSampleSearchEngineType: (type) => set({ sampleSearchEngineType: type }),
             setFreesoundApiKey: (key) => set({ freesoundApiKey: key }),
             setLocalSamplePath: (path) => set({ localSamplePath: path }),
             setMicDeviceId: (id) => set({ micDeviceId: id }),
-            
+
             setMidiMapping: (moduleId, note) => set((state) => {
                 const newMappings = { ...state.midiMappings };
-                
-                // Clear this note from any other modules first (ensure uniqueness)
                 Object.keys(newMappings).forEach(key => {
                     if (newMappings[key] === note) {
                         delete newMappings[key];
                     }
                 });
-                
-                // Set the new mapping
                 newMappings[moduleId] = note;
-                
                 return { midiMappings: newMappings };
             }),
             setMidiLearningModule: (moduleId) => set({ midiLearningModule: moduleId })
         }),
         {
             name: 'cockpit-storage',
-            partialize: (state) => ({ 
+            partialize: (state) => ({
                 language: state.language,
                 geminiApiKey: state.geminiApiKey,
                 openaiApiKey: state.openaiApiKey,
                 claudeApiKey: state.claudeApiKey,
+                deepseekApiKey: state.deepseekApiKey,
                 hfToken: state.hfToken,
+                spliceToken: state.spliceToken,
                 voiceEngine: state.voiceEngine,
                 localAiProvider: state.localAiProvider,
                 localAiBaseUrl: state.localAiBaseUrl,
+                teamCars: state.teamCars,
 
                 sampleEngine: state.sampleEngine,
                 transcriptionEngine: state.transcriptionEngine,
@@ -166,7 +224,7 @@ export const useAppState = create<AppState>()(
                 localSamplePath: state.localSamplePath,
                 midiMappings: state.midiMappings,
                 micDeviceId: state.micDeviceId,
-            }), // Only save API keys and Engine preferences
+            }),
         }
     )
 );

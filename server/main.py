@@ -401,8 +401,15 @@ class VoiceCommand(BaseModel):
     geminiKey: str = ""
     openaiKey: str = ""
     claudeKey: str = ""
+    deepseekKey: str = ""
+    spliceToken: str = ""
+    freesoundKey: str = ""
+    localSamplePath: str = ""
+    teamCars: dict = {}
     structureAnalysisEngine: str = "local"
     chordNotes: list = []
+
+_last_dropped_als_path: str = ""
 
 class LocalModelRequest(BaseModel):
     baseUrl: str
@@ -597,7 +604,30 @@ async def parse_voice_to_actions(text: str, command: VoiceCommand, current_key: 
             print(f"✅ [LLM] OLLAMA ANALYSIS COMPLETE")
         
         else:
-            return []
+            from orchestration.team_orchestrator import resolve_active_team, call_llm_provider
+            keys_map = {
+                "gemini": command.geminiKey,
+                "openai": command.openaiKey,
+                "claude": command.claudeKey,
+                "deepseek": command.deepseekKey,
+            }
+            local_map = {
+                "provider": command.localAiProvider,
+                "base_url": command.localAiBaseUrl,
+                "model": command.ollamaModel,
+            }
+            active_team = await resolve_active_team(command.teamCars, keys_map, local_map)
+            if not active_team:
+                return []
+            fallback_agent = next(iter(active_team.values()))
+            parsed_json_string = await call_llm_provider(
+                fallback_agent["provider"],
+                fallback_agent["model"],
+                f"{current_context}\n{SYSTEM_PROMPT}",
+                text,
+                keys_map,
+                local_map,
+            )
 
         # --- CLEANING & PARSING ---
         cleaned = parsed_json_string.strip().replace("```json", "").replace("```", "").replace("`", "").strip()
@@ -642,7 +672,16 @@ async def process_audio_bytes_and_command(
     geminiKey: str = "",
     sampleEngine: str = "local_mlx",
     midiEngine: str = "cloud_gemini",
-    transcriptionEngine: str = "basic-pitch"
+    transcriptionEngine: str = "basic-pitch",
+    openaiKey: str = "",
+    claudeKey: str = "",
+    deepseekKey: str = "",
+    spliceToken: str = "",
+    freesoundKey: str = "",
+    localSamplePath: str = "",
+    localAiProvider: str = "ollama",
+    localAiBaseUrl: str = "http://localhost:11434",
+    teamCarsJson: str = "{}"
 ):
     try:
         from orchestration.audio_engine import transcribe_audio
@@ -681,16 +720,9 @@ async def process_audio_bytes_and_command(
         
         # --- MODE-AWARE STT NOISE FILTER ---
         junk_words = ["もしもし", "申し訳ございません", "失礼しました", "すみません", "ご視聴ありがとうございました", "注目の話題", "告発", "字幕", "放送大学", "おやすみなさい"]
-        if any(word in text for word in junk_words) or len(text) > 100:
+        if any(word in text for word in junk_words) or len(text) > 180:
             print(f"🚫 [SERVER] BLOCKING STT HALLUCINATION: '{text}'")
             return {"status": "success", "results": []}
-
-        # --- CONTROL MODE STRICT FILTER ---
-        if mode == "control":
-            keywords = ["再生", "プレイ", "play", "スタート", "start", "停止", "止めて", "ストップ", "stop", "とめて", "最初から", "小節", "秒", "トラック", "作成", "追加", "削除", "ミュート", "ソロ", "録音", "レコーディング", "bpm", "テンポ", "キー", "調", "立ち上げて", "起動", "ロード", "入れて", "挿入", "インサート", "エフェクト", "プラグイン", "音源", "コーラス", "massive", "マッシブ", "instruments"]
-            if len(text) > 20 and not any(kw in text.lower() for kw in keywords):
-                print(f"🚫 [SERVER] BLOCKING NON-COMMAND CHATTER IN CONTROL MODE: '{text}'")
-                return {"status": "success", "results": []}
 
         if not text:
             print("⚠️ [VOICE API] TRANSCRIPTION RESULT IS EMPTY.")
@@ -703,6 +735,13 @@ async def process_audio_bytes_and_command(
             "type": "VOICE_RESULT",
             "text": text
         }))
+
+        parsed_team_cars = {}
+        try:
+            if teamCarsJson:
+                parsed_team_cars = json.loads(teamCarsJson)
+        except Exception:
+            parsed_team_cars = {}
         
         # 2. Process as a normal command
         cmd = VoiceCommand(
@@ -711,7 +750,16 @@ async def process_audio_bytes_and_command(
             language=language,
             engine=engine,
             ollamaModel=ollamaModel,
+            localAiProvider=localAiProvider,
+            localAiBaseUrl=localAiBaseUrl,
             geminiKey=geminiKey,
+            openaiKey=openaiKey,
+            claudeKey=claudeKey,
+            deepseekKey=deepseekKey,
+            spliceToken=spliceToken,
+            freesoundKey=freesoundKey,
+            localSamplePath=localSamplePath,
+            teamCars=parsed_team_cars,
             sampleEngine=sampleEngine,
             midiEngine=midiEngine,
             structureAnalysisEngine=transcriptionEngine
@@ -779,9 +827,9 @@ async def start_voice_recording():
     recording_active = True
     await broadcast_status("🐶 LISTENING... (Speak now)")
     
-    # Start auto-stop background task (4 seconds limit)
+    # Start auto-stop background task (7.5 seconds limit for natural producer sentences)
     async def auto_stop_after_delay():
-        await asyncio.sleep(4.0)
+        await asyncio.sleep(7.5)
         global recording_active
         if recording_active:
             print("⏳ [BACKEND REC] Auto-stop triggered after 4 seconds!")
@@ -836,6 +884,15 @@ async def stop_voice_recording(
     engine: str = Form("cloud_gemini"),
     ollamaModel: str = Form("gemma4:latest"),
     geminiKey: str = Form(""),
+    openaiKey: str = Form(""),
+    claudeKey: str = Form(""),
+    deepseekKey: str = Form(""),
+    spliceToken: str = Form(""),
+    freesoundKey: str = Form(""),
+    localSamplePath: str = Form(""),
+    localAiProvider: str = Form("ollama"),
+    localAiBaseUrl: str = Form("http://localhost:11434"),
+    teamCarsJson: str = Form("{}"),
     sampleEngine: str = Form("local_mlx"),
     midiEngine: str = Form("cloud_gemini"),
     transcriptionEngine: str = Form("basic-pitch")
@@ -897,7 +954,10 @@ async def stop_voice_recording(
         pass
         
     return await process_audio_bytes_and_command(
-        audio_bytes, mode, language, engine, ollamaModel, geminiKey, sampleEngine, midiEngine, transcriptionEngine
+        audio_bytes, mode, language, engine, ollamaModel, geminiKey, sampleEngine, midiEngine, transcriptionEngine,
+        openaiKey=openaiKey, claudeKey=claudeKey, deepseekKey=deepseekKey,
+        spliceToken=spliceToken, freesoundKey=freesoundKey, localSamplePath=localSamplePath,
+        localAiProvider=localAiProvider, localAiBaseUrl=localAiBaseUrl, teamCarsJson=teamCarsJson
     )
 
 @app.post("/api/v1/voice/transcribe_and_command")
@@ -914,7 +974,10 @@ async def transcribe_and_command(
 ):
     audio_bytes = await file.read()
     return await process_audio_bytes_and_command(
-        audio_bytes, mode, language, engine, ollamaModel, geminiKey, sampleEngine, midiEngine, transcriptionEngine
+        audio_bytes, mode, language, engine, ollamaModel, geminiKey, sampleEngine, midiEngine, transcriptionEngine,
+        openaiKey=openaiKey, claudeKey=claudeKey, deepseekKey=deepseekKey,
+        spliceToken=spliceToken, freesoundKey=freesoundKey, localSamplePath=localSamplePath,
+        localAiProvider=localAiProvider, localAiBaseUrl=localAiBaseUrl, teamCarsJson=teamCarsJson
     )
 
 @app.post("/api/v1/voice/command")
@@ -1300,7 +1363,7 @@ async def process_voice_command(command: VoiceCommand):
     cleaned_text = re.sub(r'\d{1,2}:\d{2}', '', command.text)
     text_lower = cleaned_text.lower()
     
-    if command.mode == "control":
+    if command.mode in ("control", "team"):
         # Check for transport keywords
         is_play = any(kw in text_lower for kw in ["再生", "プレイ", "play", "スタート", "start"])
         is_stop = any(kw in text_lower for kw in ["停止", "止めて", "ストップ", "stop", "とめて"])
@@ -1345,6 +1408,44 @@ async def process_voice_command(command: VoiceCommand):
             actions = [{"action": "stop"}]
 
     try:
+        # --- MULTI-AI TEAM PRODUCER ORCHESTRATION (JINBEIBLETON v2.0) ---
+        from orchestration.team_orchestrator import is_team_composition_intent, run_team_session
+
+        if not actions and (
+            command.mode == "team"
+            or (command.mode == "control" and is_team_composition_intent(command.text))
+        ):
+            if is_team_composition_intent(command.text) or command.mode == "team":
+                # Check if this is actually a simple single transport/mixer command vs team composition
+                simple_ctrl_kws = ["再生", "停止", "止めて", "ミュート", "ソロ", "録音", "ループ", "マーカー", "小節から", "db", "ローカット"]
+                is_pure_simple_ctrl = any(k in text_lower for k in simple_ctrl_kws) and not is_team_composition_intent(command.text)
+                if not is_pure_simple_ctrl:
+                    async def _ws_broadcast_dict(payload: dict):
+                        await manager.broadcast(json.dumps(payload, ensure_ascii=False))
+
+                    return await run_team_session(
+                        prompt_text=command.text,
+                        current_bpm=current_bpm,
+                        current_key=current_key,
+                        team_cars=command.teamCars,
+                        keys={
+                            "gemini": command.geminiKey,
+                            "openai": command.openaiKey,
+                            "claude": command.claudeKey,
+                            "deepseek": command.deepseekKey,
+                            "splice": command.spliceToken,
+                            "freesound": command.freesoundKey,
+                        },
+                        local_cfg={
+                            "provider": command.localAiProvider,
+                            "base_url": command.localAiBaseUrl,
+                            "model": command.ollamaModel,
+                            "sample_path": command.localSamplePath,
+                        },
+                        broadcast_fn=_ws_broadcast_dict,
+                        last_als_path=_last_dropped_als_path,
+                    )
+
         # --- NEW: USE THE CENTRAL PARSING ENGINE (Only if not already decided by Fast-Path) ---
         if not actions:
             actions = await parse_voice_to_actions(command.text, command, current_key, current_bpm)
@@ -1856,6 +1957,67 @@ async def get_random_dog_advice():
     except Exception as e:
         print(f"❌ [RANDOM ADVISOR] ERROR: {e}")
         return {"status": "error", "msg": str(e)}
+
+@app.post("/api/v1/learn/als")
+async def learn_als_project(
+    file: UploadFile = File(...),
+    file_path: str = Form("")
+):
+    """
+    Learns the producer's musical, synth, and mixing habits from a dropped Ableton .als file.
+    Zero LLM tokens consumed!
+    """
+    global _last_dropped_als_path
+    try:
+        from orchestration.als_engine import learn_from_als_bytes
+
+        await manager.broadcast(json.dumps({"type": "TEAM_CARS_UPDATE", "cars": ["tractor"]}))
+        await broadcast_advice(f"🚜『{file.filename}』を受け取ったワン！トラクターがあなたの曲のクセ・使用シンセ・バランスを学習中だワン！がんばれ〜！")
+        await broadcast_status(f">>> 🚜 LEARNING STYLE FROM {file.filename}...")
+
+        raw_bytes = await file.read()
+
+        # Save a local reference copy if original path wasn't available via Electron
+        if file_path and os.path.exists(file_path):
+            _last_dropped_als_path = file_path
+        else:
+            server_dir = Path(__file__).parent.absolute()
+            temp_dir = server_dir / "temp"
+            temp_dir.mkdir(exist_ok=True)
+            saved_als = temp_dir / (file.filename or f"dropped_{int(time.time())}.als")
+            saved_als.write_bytes(raw_bytes)
+            _last_dropped_als_path = str(saved_als)
+
+        result = await asyncio.to_thread(learn_from_als_bytes, raw_bytes, file.filename or "project.als")
+        await manager.broadcast(json.dumps({"type": "TEAM_CARS_UPDATE", "cars": []}))
+
+        digest = result.get("digest") or {}
+        learned_count = digest.get("projects_learned", 1)
+        advice_msg = (
+            f"学習完了だワン！！🎉『{result['filename']}』（{int(round(result['bpm']))} BPM / {result['key']} / "
+            f"{result['track_count']}トラック / {result['notes_analyzed']}ノート）から、あなたの打ち込みのクセと愛用デバイスをしっかり記憶したワン！"
+            f"（累計学習プロジェクト: {learned_count}曲）"
+        )
+        await broadcast_advice(advice_msg)
+        await manager.broadcast(json.dumps({"type": "SUCCESS", "msg": f"LEARNED {file.filename} ({learned_count} SONGS)"}))
+        return result
+    except Exception as e:
+        await manager.broadcast(json.dumps({"type": "TEAM_CARS_UPDATE", "cars": []}))
+        print(f"❌ [ALS LEARN ERROR] {e}")
+        await broadcast_advice(f"ごめんワン、.alsの読み込みに失敗しちゃったワン: {e}")
+        return {"status": "error", "msg": str(e)}
+
+
+@app.get("/api/v1/style/digest")
+async def get_style_digest():
+    from orchestration.als_engine import load_style_profile
+    prof = load_style_profile()
+    return {
+        "status": "online",
+        "digest": prof.get("habit_digest") or {},
+        "projects_count": len(prof.get("als_projects") or {}),
+    }
+
 
 @app.get("/api/v1/system/status")
 async def get_system_status():

@@ -39,9 +39,10 @@ const App: React.FC = () => {
     const [progress, setProgress] = useState(0);
     const [latestSample, setLatestSample] = useState<{file: string, prompt: string, key: string, bpm: number} | null>(null);
     const [activeModule, setActiveModuleState] = useState<string | null>(null);
+    const [teamActiveCars, setTeamActiveCars] = useState<string[]>([]);
     const [voiceText, setVoiceText] = useState<string | null>(null);
     const [isConfigOpen, setConfigOpen] = useState(false);
-    // Removed splice search state
+    const [focusedConfigCar, setFocusedConfigCar] = useState<'red' | 'yellow' | 'blue' | 'tractor' | null>(null);
     const [isSuccess, setIsSuccess] = useState(false);
     const [isPoofing, setIsPoofing] = useState(false); 
     const [isMixing, setIsMixing] = useState(false);
@@ -65,20 +66,15 @@ const App: React.FC = () => {
 
     const [latestMidi, setLatestMidi] = useState<{file: string, notes: number} | null>(null);
 
-    // Dismiss logic for MIDI
     const handleDismissMidi = React.useCallback(() => {
         setLatestMidi(null);
     }, []);
 
-    // Activate a module exclusively
     const activateModule = React.useCallback((id: string) => {
-        // REMOVED: handleDismissSample() - Let the user decide when to dismiss
         setActiveModuleState(prev => prev === id ? null : id); 
     }, []);
 
-    // Short momentary pulse
     const triggerShortVibration = React.useCallback((id: string, durationMs: number = 300) => {
-        // REMOVED: handleDismissSample() - Keep sample visible
         setActiveModuleState(id);
         setTimeout(() => setActiveModuleState(prev => prev === id ? null : prev), durationMs);
     }, []);
@@ -104,37 +100,25 @@ const App: React.FC = () => {
 
     const toggleBgm = React.useCallback(() => {
         const nextState = !isBgmPlaying;
-        console.log(`🎵 [BGM] Toggling to: ${nextState}`);
         setBgmPlaying(nextState);
         if (audioRef.current) {
             if (nextState) {
                 audioRef.current.currentTime = 0;
-                audioRef.current.play().then(() => {
-                    console.log("✅ [BGM] Playback started successfully");
-                }).catch(e => {
-                    console.error("❌ [BGM] Playback failed:", e);
-                });
+                audioRef.current.play().catch(e => console.error("❌ [BGM] Playback failed:", e));
             } else {
                 audioRef.current.pause();
-                console.log("⏸️ [BGM] Playback paused");
             }
-        } else {
-            console.warn("⚠️ [BGM] Audio element not found!");
         }
         let statusText = nextState ? "BGM ON" : "BGM OFF";
         if (isGenerating) {
             statusText = sampleEngine === 'cloud_lyria' 
               ? '>>> GEMINI LYRIA IS COMPOSING...' 
-              : '>>> LOCAL MLX ENGINE IS COMPOSING...';
+              : '>>> AI TEAM IS WORKING...';
         } else if (isListening) {
-            statusText = '🐶 LISTENING...';
+            statusText = '🐶 JINBEI LISTENING...';
         }
         setStatusMessage(statusText);
     }, [isBgmPlaying, setBgmPlaying, isGenerating, sampleEngine, isListening, setStatusMessage]);
-
-
-
-
 
     const handleCancelAll = React.useCallback(() => {
         setIsGenerating(false);
@@ -142,18 +126,21 @@ const App: React.FC = () => {
         setStatusMessage("SYSTEM READY");
         setProgress(0);
         setActiveModuleState(null);
+        setTeamActiveCars([]);
         setVoiceText(null);
         setIsSuccess(false);
         handleDismissSample();
         handleDismissMidi();
-        if (navigator.vibrate) navigator.vibrate([50, 30, 50]); // Feedback pulse
+        if (navigator.vibrate) navigator.vibrate([50, 30, 50]);
         console.log("🛑 [SYSTEM] EMERGENCY CANCEL TRIGGERED");
     }, [setStatusMessage, handleDismissSample, handleDismissMidi]);
 
     useEventSubscriptions({
         isGenerating, setIsGenerating,
         setProgress, setIsSuccess, setVoiceText,
-        setActiveVoiceMode, setActiveModuleState, setIsListening, isListening,
+        setActiveVoiceMode, setActiveModuleState,
+        teamActiveCars, setTeamActiveCars,
+        setIsListening, isListening,
         setLatestSample, setLatestMidi,
         handleDismissSample, handleDismissMidi,
         toggleBgm, latestSample, latestMidi,
@@ -188,25 +175,30 @@ const App: React.FC = () => {
             </AnimatePresence>
 
             <div className="stage-container">
-                {/* Invisible drag bar for window movement (Top 40px) */}
                 <div className="window-drag-bar" />
                 <img src="./assets/bg-2.png" className="full-layer no-click" alt="Background" />
 
                 <Stage 
                     voiceText={voiceText} setVoiceText={setVoiceText} setIsSuccess={setIsSuccess}
-                    activeModule={activeModule} isListening={isListening} activeVoiceMode={activeVoiceMode}
+                    activeModule={activeModule} teamActiveCars={teamActiveCars}
+                    isListening={isListening} activeVoiceMode={activeVoiceMode}
                     isGenerating={isGenerating} isMixing={isMixing}
                     latestSample={latestSample} latestMidi={latestMidi} isPoofing={isPoofing}
                     isPreviewPlaying={isPreviewPlaying} setIsPreviewPlaying={setIsPreviewPlaying} previewAudioRef={previewAudioRef}
                     activateModule={activateModule} triggerShortVibration={triggerShortVibration}
                     isBgmPlaying={isBgmPlaying} toggleBgm={toggleBgm} currentBpm={currentBpm}
                     handleCancelAll={handleCancelAll}
-                    onOpenConfig={() => setConfigOpen(true)}
+                    onOpenConfig={() => { setFocusedConfigCar(null); setConfigOpen(true); }}
+                    onOpenCarConfig={(carId) => { setFocusedConfigCar(carId); setConfigOpen(true); }}
                 />
 
                 <DropZoneOverlay isDragging={isDragging} />
 
-                <ConfigModal isOpen={isConfigOpen} onClose={() => setConfigOpen(false)} />
+                <ConfigModal
+                    isOpen={isConfigOpen}
+                    focusedCar={focusedConfigCar}
+                    onClose={() => { setConfigOpen(false); setFocusedConfigCar(null); }}
+                />
 
                 <UpdateNotifier />
 
@@ -217,7 +209,7 @@ const App: React.FC = () => {
                     <div className="status-item"><div className="label-small retro-text">KEY</div><div className="value-pnm retro-text">{currentKey}</div></div>
                 </div>
 
-                {/* --- STATUS CONSOLE (FULLY RESTORED) --- */}
+                {/* --- STATUS CONSOLE --- */}
                 <Console 
                     isListening={isListening}
                     isGenerating={isGenerating} setIsGenerating={setIsGenerating}
@@ -228,7 +220,7 @@ const App: React.FC = () => {
                     setActiveVoiceMode={setActiveVoiceMode}
                 />
 
-                {/* --- GLOBAL SPEECH BUBBLE (ENSURED TOP LAYER) --- */}
+                {/* --- GLOBAL SPEECH BUBBLE (JINBEI COMMANDER & CHEERLEADER) --- */}
                 <AnimatePresence>
                     {voiceText && (
                         <motion.div 
@@ -241,11 +233,24 @@ const App: React.FC = () => {
                                 zIndex: 9999999,
                                 pointerEvents: 'none'
                             }}
-                            initial={{ opacity: 0, scale: 0.8 }}
+                            initial={{ opacity: 0, scale: 0.85 }}
                             animate={{ opacity: 1, scale: 1 }}
-                            exit={{ opacity: 0, scale: 0.8 }}
+                            exit={{ opacity: 0, scale: 0.85 }}
                         >
-                            <div className="speech-bubble" style={{ background: 'white', color: '#333', pointerEvents: 'auto', border: '4px solid #fff' }}>
+                            <div
+                                className="speech-bubble"
+                                style={{
+                                    background: 'white',
+                                    color: '#222',
+                                    pointerEvents: 'auto',
+                                    border: '4px solid #fff',
+                                    maxWidth: '38vw',
+                                    whiteSpace: 'pre-wrap',
+                                    cursor: 'pointer'
+                                }}
+                                onClick={() => setVoiceText(null)}
+                                title="Click to dismiss"
+                            >
                                 {voiceText}
                             </div>
                         </motion.div>

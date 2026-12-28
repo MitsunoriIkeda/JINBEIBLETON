@@ -70,7 +70,39 @@ class Clip(Interface):
         return dict_markers
 
     def set_notes(self, ns, notes):
-        return ns.set_notes(tuple(notes))
+        cleaned = []
+        for n in notes:
+            pitch = max(0, min(127, int(n[0])))
+            start = max(0.0, float(n[1]))
+            dur = max(0.02, float(n[2]))
+            vel = max(1, min(127, int(round(float(n[3])))))
+            muted = bool(n[4]) if len(n) > 4 else False
+            cleaned.append((pitch, start, dur, vel, muted))
+
+        try:
+            import Live
+            if hasattr(ns, "add_new_notes") and hasattr(Live.Clip, "MidiNoteSpecification"):
+                if hasattr(ns, "remove_notes_extended"):
+                    ns.remove_notes_extended(0, 128, 0.0, 999999.0)
+                elif hasattr(ns, "remove_notes"):
+                    ns.remove_notes(0.0, 0, 999999.0, 128)
+                specs = tuple(
+                    Live.Clip.MidiNoteSpecification(
+                        pitch=p,
+                        start_time=s,
+                        duration=d,
+                        velocity=v,
+                        mute=m
+                    )
+                    for (p, s, d, v, m) in cleaned
+                )
+                if specs:
+                    return ns.add_new_notes(specs)
+                return None
+        except Exception:
+            pass
+
+        return ns.set_notes(tuple(cleaned))
 
     def replace_selected_notes(self, ns, notes):
         return ns.replace_selected_notes(tuple(notes))

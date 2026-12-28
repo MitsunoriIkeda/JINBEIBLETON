@@ -11,6 +11,8 @@ interface EventSubscriptionsProps {
     setVoiceText: (val: string | null | ((prev: string | null) => string | null)) => void;
     setActiveVoiceMode: (val: string | null) => void;
     setActiveModuleState: (val: string | null) => void;
+    teamActiveCars: string[];
+    setTeamActiveCars: (cars: string[]) => void;
     setIsListening: (val: boolean) => void;
     isListening: boolean;
     setLatestSample: (val: any) => void;
@@ -27,10 +29,8 @@ interface EventSubscriptionsProps {
 }
 
 export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
-
     const { statusMessage, setBpm, setKey, setStatusMessage, setBgmPlaying, setMidiLearningModule } = useAppState();
-    
-    // Store all props in a ref to keep them stable and avoid re-triggering the main effect
+
     const propsRef = useRef(props);
     propsRef.current = props;
 
@@ -58,7 +58,7 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
 
         const connectWebSocket = () => {
             ws = new WebSocket('ws://localhost:8002/ws');
-            
+
             ws.onopen = () => {
                 console.log('[App] WebSocket Connected');
                 propsRef.current.setIsServerConnected(true);
@@ -67,53 +67,65 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
 
             ws.onmessage = (event) => {
                 const data = JSON.parse(event.data);
-                const p = propsRef.current; // Always use current props from ref
+                const p = propsRef.current;
 
                 if (data.type === 'BPM') setBpm(data.value);
                 if (data.type === 'KEY') setKey(data.value);
                 if (data.type === 'TIME') eventBus.emit('SYNC_DATA', { time: data.value });
+
+                if (data.type === 'TEAM_CARS_UPDATE') {
+                    const activeCars = Array.isArray(data.cars) ? data.cars : [];
+                    p.setTeamActiveCars(activeCars);
+                    if (activeCars.length > 0) {
+                        p.setIsGenerating(true);
+                    }
+                }
+
                 if (data.type === 'AUTO_STOP_TRIGGER') {
-                    console.log("⏳ [WS] AUTO_STOP_TRIGGER received from backend!");
                     if (p.isListening) {
                         eventBus.emit(EVENTS.TRIGGER_VOICE);
                     }
                 }
+
                 if (data.type === 'VOLUME_UPDATE') {
                     const percentage = Math.min(100, Math.max(0, Math.round(data.volume * 100)));
                     const boosted = Math.min(100, percentage * 2.5);
-                    console.log(`🎙 [UI WS] VOLUME_UPDATE received: ${data.volume} -> boosted: ${boosted}%`);
-                    
+
                     const upperStatus = statusMessage.toUpperCase();
                     const isSystemReady = upperStatus.includes("READY") || upperStatus.includes("COMPLETE") || upperStatus.includes("ERROR") || upperStatus.includes("HUH");
                     const isVoiceListeningState = upperStatus.includes("LISTENING") && !upperStatus.includes("VIBE") && !upperStatus.includes("MIX");
                     if (!p.isListening && !isSystemReady && isVoiceListeningState) {
-                        console.log("🛠 [Self-Healing] Active volume updates detected. Forcing isListening to true!");
                         p.setIsListening(true);
                     }
                     eventBus.emit('MIC_VOLUME', boosted);
                 }
+
                 if (data.type === 'VOICE_RESULT') {
                     handleVoiceResult(data.text);
                 }
-                
+
                 if (data.type === 'STATUS') {
                     setStatusMessage(data.msg);
                     const upperMsg = data.msg.toUpperCase();
                     const isError = upperMsg.includes("ERROR") || upperMsg.includes("FAILED");
                     const isActive = !isError && (
-                                     upperMsg.includes("LISTENING") || upperMsg.includes("ANALYZING") || 
-                                     upperMsg.includes("GENERATING") || upperMsg.includes("COMPOSING") || 
-                                     upperMsg.includes("MLX") || upperMsg.includes("LYRIA") ||
-                                     upperMsg.includes("TRANSCRIBING") || upperMsg.includes("SCANNING") ||
-                                     upperMsg.includes("AUDIT") || upperMsg.includes("WORKING") ||
-                                     upperMsg.includes("PROCESSING") || upperMsg.includes("HEARD") ||
-                                     upperMsg.includes("EXECUTING") || upperMsg.includes("BUSY") ||
-                                     upperMsg.includes("CREATING")
-                                     );
+                        upperMsg.includes("LISTENING") || upperMsg.includes("ANALYZING") ||
+                        upperMsg.includes("GENERATING") || upperMsg.includes("COMPOSING") ||
+                        upperMsg.includes("MLX") || upperMsg.includes("LYRIA") ||
+                        upperMsg.includes("TRANSCRIBING") || upperMsg.includes("SCANNING") ||
+                        upperMsg.includes("AUDIT") || upperMsg.includes("WORKING") ||
+                        upperMsg.includes("PROCESSING") || upperMsg.includes("HEARD") ||
+                        upperMsg.includes("EXECUTING") || upperMsg.includes("BUSY") ||
+                        upperMsg.includes("CREATING") || upperMsg.includes("LEARNING") ||
+                        upperMsg.includes("STRIPPING") || upperMsg.includes("DESIGNING") ||
+                        upperMsg.includes("WRITING")
+                    );
                     if (isActive) {
                         p.setIsGenerating(true);
                     } else if (upperMsg.includes("READY") || upperMsg.includes("COMPLETE") || upperMsg.includes("ERROR") || upperMsg.includes("HUH")) {
-                        p.setIsGenerating(false);
+                        if (p.teamActiveCars.length === 0) {
+                            p.setIsGenerating(false);
+                        }
                         p.setIsListening(false);
                     }
                 }
@@ -134,6 +146,7 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
                 }
 
                 if (data.type === 'SUCCESS') {
+                    p.setTeamActiveCars([]);
                     p.setIsGenerating(false);
                     p.setActiveVoiceMode(null);
                     p.setIsSuccess(true);
@@ -141,39 +154,42 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
                     setTimeout(() => {
                         p.setIsSuccess(false);
                         setStatusMessage("SYSTEM READY");
-                    }, 2500);
+                    }, 3500);
+                    setTimeout(() => {
+                        p.setVoiceText(prev => prev?.startsWith("🐶") ? null : prev);
+                    }, 7500);
                 }
 
                 if (data.type === 'SAMPLE_GENERATED') {
-                    if (p.latestSample) p.handleDismissSample(); 
+                    if (p.latestSample) p.handleDismissSample();
                     if (p.latestMidi) p.handleDismissMidi();
-                    p.setProgress(100);
-                    
+
                     setTimeout(() => {
-                        const resultObj = { 
-                            file: `http://localhost:8002${data.file}`, 
-                            prompt: data.prompt, 
-                            key: data.key, 
-                            bpm: data.bpm 
+                        const resultObj = {
+                            file: `http://localhost:8002${data.file}`,
+                            prompt: data.prompt,
+                            key: data.key,
+                            bpm: data.bpm
                         };
-                        
+
                         if (data.isMidi) {
                             p.setLatestMidi(resultObj);
-                            setStatusMessage("✨ AI MIDI READY");
                         } else {
                             p.setLatestSample(resultObj);
-                            setStatusMessage("✨ AI LOOP READY");
                         }
-                        
-                        p.setIsGenerating(false);
-                        p.setActiveModuleState(null);
-                        p.setIsSuccess(true);
-                        
-                        setTimeout(() => {
-                            p.setIsSuccess(false);
-                            setStatusMessage("SYSTEM READY");
-                        }, 2500);
-                    }, 500);
+
+                        if (p.teamActiveCars.length === 0) {
+                            p.setProgress(100);
+                            p.setIsGenerating(false);
+                            p.setActiveModuleState(null);
+                            p.setIsSuccess(true);
+                            setStatusMessage(data.isMidi ? "✨ AI MIDI READY" : "✨ AI LOOP READY");
+                            setTimeout(() => {
+                                p.setIsSuccess(false);
+                                setStatusMessage("SYSTEM READY");
+                            }, 2500);
+                        }
+                    }, 300);
                 }
 
                 if (data.type === 'TRANSCRIPTION_FINISHED') {
@@ -193,15 +209,25 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
                 }
 
                 if (data.type === 'DOG_ADVICE') {
-                    const isWaitMessage = data.advice.includes("お待ち") || data.advice.includes("生成");
-                    if (!isWaitMessage) {
+                    const teamWorking = p.teamActiveCars.length > 0;
+                    const isCheeringOrWorking =
+                        teamWorking ||
+                        data.advice.includes("お待ち") ||
+                        data.advice.includes("生成") ||
+                        data.advice.includes("出動") ||
+                        data.advice.includes("ファイト") ||
+                        data.advice.includes("がんばれ") ||
+                        data.advice.includes("学習中");
+                    if (!isCheeringOrWorking) {
                         p.setIsGenerating(false);
                         p.setActiveVoiceMode(null);
                         p.setActiveModuleState(null);
                         setStatusMessage('DOG ADVISOR: ANSWERED!');
                     }
                     p.setVoiceText(`🐶 ${data.advice}`);
-                    p.setIsSuccess(true);
+                    if (!isCheeringOrWorking) {
+                        p.setIsSuccess(true);
+                    }
                 }
 
                 if (data.type === 'MIX_START') {
@@ -225,7 +251,7 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
 
                 if (data.type === 'TRANSPORT_PLAY') setBgmPlaying(true);
                 if (data.type === 'TRANSPORT_STOP') setBgmPlaying(false);
-                
+
                 if (data.type === 'MIDI_LEARNED') {
                     setMidiLearningModule(null);
                     setStatusMessage(`✨ MIDI ASSIGNED: ${data.note}`);
@@ -233,6 +259,7 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
                 }
 
                 if (data.type === 'ERROR') {
+                    p.setTeamActiveCars([]);
                     p.setIsGenerating(false);
                     p.setActiveVoiceMode(null);
                     setMidiLearningModule(null);
@@ -254,18 +281,21 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
             const p = propsRef.current;
             setStatusMessage(msg);
             const upperMsg = msg.toUpperCase();
-            const isActive = upperMsg.includes("ANALYZING") || 
-                             upperMsg.includes("GENERATING") || upperMsg.includes("COMPOSING") || 
-                             upperMsg.includes("MLX") || upperMsg.includes("LYRIA") ||
-                             upperMsg.includes("TRANSCRIBING") || upperMsg.includes("SCANNING") ||
-                             upperMsg.includes("AUDIT") || upperMsg.includes("WORKING") ||
-                             upperMsg.includes("PROCESSING") || upperMsg.includes("HEARD") ||
-                             upperMsg.includes("EXECUTING") || upperMsg.includes("BUSY") ||
-                             upperMsg.includes("CREATING");
+            const isActive =
+                upperMsg.includes("ANALYZING") ||
+                upperMsg.includes("GENERATING") || upperMsg.includes("COMPOSING") ||
+                upperMsg.includes("MLX") || upperMsg.includes("LYRIA") ||
+                upperMsg.includes("TRANSCRIBING") || upperMsg.includes("SCANNING") ||
+                upperMsg.includes("AUDIT") || upperMsg.includes("WORKING") ||
+                upperMsg.includes("PROCESSING") || upperMsg.includes("HEARD") ||
+                upperMsg.includes("EXECUTING") || upperMsg.includes("BUSY") ||
+                upperMsg.includes("CREATING") || upperMsg.includes("LEARNING");
             if (isActive) {
                 p.setIsGenerating(true);
             } else if (upperMsg.includes("READY") || upperMsg.includes("COMPLETE") || upperMsg.includes("ERROR") || upperMsg.includes("HUH")) {
-                p.setIsGenerating(false);
+                if (p.teamActiveCars.length === 0) {
+                    p.setIsGenerating(false);
+                }
                 p.setIsListening(false);
             }
         };
@@ -284,7 +314,7 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
         const handleTriggerVoice = (mode: string) => {
             const p = propsRef.current;
             p.setIsListening(true);
-            p.setActiveVoiceMode(mode);
+            p.setActiveVoiceMode(mode || 'team');
         };
 
         const handleVoiceEnd = () => {
@@ -307,17 +337,19 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
 
         const handleCommandComplete = () => {
             const p = propsRef.current;
+            if (p.teamActiveCars.length > 0) return;
             const currentStatus = useAppState.getState().statusMessage;
             const upperMsg = currentStatus.toUpperCase();
-            const isActive = upperMsg.includes("LISTENING") || upperMsg.includes("ANALYZING") || 
-                             upperMsg.includes("GENERATING") || upperMsg.includes("COMPOSING") || 
-                             upperMsg.includes("MLX") || upperMsg.includes("LYRIA") ||
-                             upperMsg.includes("TRANSCRIBING") || upperMsg.includes("SCANNING") ||
-                             upperMsg.includes("AUDIT") || upperMsg.includes("WORKING") ||
-                             upperMsg.includes("PROCESSING") || upperMsg.includes("HEARD") ||
-                             upperMsg.includes("EXECUTING") || upperMsg.includes("BUSY") ||
-                             upperMsg.includes("CREATING");
-            
+            const isActive =
+                upperMsg.includes("LISTENING") || upperMsg.includes("ANALYZING") ||
+                upperMsg.includes("GENERATING") || upperMsg.includes("COMPOSING") ||
+                upperMsg.includes("MLX") || upperMsg.includes("LYRIA") ||
+                upperMsg.includes("TRANSCRIBING") || upperMsg.includes("SCANNING") ||
+                upperMsg.includes("AUDIT") || upperMsg.includes("WORKING") ||
+                upperMsg.includes("PROCESSING") || upperMsg.includes("HEARD") ||
+                upperMsg.includes("EXECUTING") || upperMsg.includes("BUSY") ||
+                upperMsg.includes("CREATING");
+
             if (!isActive) {
                 p.setIsGenerating(false);
                 p.setActiveVoiceMode(null);
@@ -346,7 +378,7 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
             p.setVoiceText(`🐶 ${advice}`);
             p.setIsSuccess(true);
         });
-        
+
         eventBus.on(EVENTS.TRIGGER_SAMPLE_GEN, () => {
             const p = propsRef.current;
             p.setIsListening(false);
@@ -368,5 +400,5 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
             eventBus.off(EVENTS.COMMAND_COMPLETE, handleCommandComplete);
             eventBus.off(EVENTS.TRIGGER_CANCEL, handleTriggerCancel);
         };
-    }, []); 
+    }, []);
 };

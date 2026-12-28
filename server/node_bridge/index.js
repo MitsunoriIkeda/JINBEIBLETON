@@ -2,13 +2,123 @@ const { Ableton } = require("ableton-js");
 const { Browser } = require("ableton-js/ns/browser");
 const express = require("express");
 const cors = require("cors");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
 const app = express();
 const port = 8005;
 
 const ableton = new Ableton({ host: "127.0.0.1", port: 11000 });
 const browser = new Browser(ableton);
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "25mb" }));
+
+// Sequential queue so multi-agent cars never collide on selected_track / browser load
+let _bridgeQueue = Promise.resolve();
+function enqueueBridgeTask(fn) {
+    const next = _bridgeQueue.then(fn, fn);
+    _bridgeQueue = next.catch(() => {});
+    return next;
+}
+
+function normalizeMidiNotesForClip(rawNotes) {
+    if (!Array.isArray(rawNotes)) return [];
+    return rawNotes.map((n) => {
+        if (Array.isArray(n)) {
+            return {
+                pitch: Math.max(0, Math.min(127, parseInt(n[0] ?? 60, 10))),
+                time: Math.max(0, parseFloat(n[1] ?? 0)),
+                duration: Math.max(0.05, parseFloat(n[2] ?? 0.5)),
+                velocity: Math.max(1, Math.min(127, Math.round(parseFloat(n[3] ?? 95)))),
+                muted: Boolean(n[4] ?? false),
+            };
+        }
+        const t = n.time !== undefined ? n.time : (n.start_time !== undefined ? n.start_time : 0);
+        return {
+            pitch: Math.max(0, Math.min(127, parseInt(n.pitch ?? 60, 10))),
+            time: Math.max(0, parseFloat(t)),
+            duration: Math.max(0.05, parseFloat(n.duration ?? 0.5)),
+            velocity: Math.max(1, Math.min(127, Math.round(parseFloat(n.velocity ?? 95)))),
+            muted: Boolean(n.muted ?? n.mute ?? false),
+        };
+    });
+}
+
+async function applyDeviceParameters(device, paramList) {
+    if (!device || !Array.isArray(paramList) || paramList.length === 0) return 0;
+    const devParams = await device.get("parameters");
+    const paramSynonyms = {
+        "cutoff": ["filter 1 freq", "filter freq", "frequency", "cutoff", "1 frequency a", "freq"],
+        "resonance": ["filter 1 res", "filter res", "resonance", "res", "1 resonance a", "q"],
+        "detune": ["unison amount", "detune", "spread", "voices"],
+        "osc1pos": ["osc 1 pos", "osc a wt pos", "wave position", "osc 1 wave"],
+        "osc2pos": ["osc 2 pos", "osc b wt pos", "osc 2 wave"],
+        "subgain": ["sub gain", "sub level", "sub"],
+        "attack": ["amp attack", "a attack", "env 1 attack", "attack"],
+        "decay": ["amp decay", "a decay", "env 1 decay", "decay"],
+        "sustain": ["amp sustain", "a sustain", "env 1 sustain", "sustain"],
+        "release": ["amp release", "a release", "env 1 release", "release"],
+        "drive": ["drive", "filter 1 drive", " saturator drive", "amount"],
+        "mix": ["dry/wet", "drywet", "mix", "amount", "blend"],
+        "lowcut": ["1 frequency a", "frequency", "low cut", "freq"],
+    };
+
+    let applied = 0;
+    for (const item of paramList) {
+        if (!item || !item.parameter_name) continue;
+        const targetNorm = normalizeText(item.parameter_name);
+        const candidates = (paramSynonyms[targetNorm] || [item.parameter_name]).map(normalizeText);
+
+        let matched = devParams.find((p) => {
+            const pNorm = normalizeText(p.raw.name || "");
+            return candidates.some((c) => pNorm === c);
+        });
+        if (!matched) {
+            matched = devParams.find((p) => {
+                const pNorm = normalizeText(p.raw.name || "");
+                return candidates.some((c) => pNorm.includes(c) || c.includes(pNorm));
+            });
+        }
+        if (!matched) continue;
+
+        try {
+            const pMin = await matched.get("min");
+            const pMax = await matched.get("max");
+            let val = parseFloat(item.value);
+            if (Number.isNaN(val)) continue;
+
+            if (item.normalized === true && pMax > pMin) {
+                val = pMin + Math.max(0, Math.min(1, val)) * (pMax - pMin);
+            } else if (val > pMax && pMax <= 1.0 && pMin >= 0.0 && val <= 100) {
+                val = val / 100.0;
+            }
+            val = Math.max(pMin, Math.min(pMax, val));
+            await matched.set("value", val);
+            applied++;
+            console.log(`   🎛️ [SYNTH PARAM] ${device.raw.name} -> '${matched.raw.name}' = ${val.toFixed(3)}`);
+        } catch (err) {
+            console.log(`   ⚠️ [SYNTH PARAM] Failed setting '${item.parameter_name}': ${err.message}`);
+        }
+    }
+    return applied;
+}
+
+async function loadBrowserDeviceByCategories(searchName, categories) {
+    if (!searchName) return false;
+    const norm = normalizeText(searchName);
+    if (!norm) return false;
+    for (const cat of categories) {
+        try {
+            const items = await browser.get(cat);
+            if (items && (await searchAndLoad(items, norm))) {
+                return true;
+            }
+        } catch (e) {
+            console.log(`   ⚠️ [BROWSER] Category '${cat}' skipped: ${e.message}`);
+        }
+    }
+    return false;
+}
 
 const normalizeText = (text) => (text || "").toLowerCase().replace(/[\s\-_]/g, "").trim();
 
@@ -179,11 +289,12 @@ app.get("/api/v1/ableton/sync", async (req, res) => {
 });
 
 app.post("/api/v1/ableton/execute", async (req, res) => {
+    return enqueueBridgeTask(async () => {
     const raw = req.body;
     const action = raw.action;
     // Flatten: main.py sends {"action": "x", "params": {...}}, so merge params into top-level
     const params = raw.params ? { ...raw, ...raw.params } : raw;
-    console.log(`📡 [INCOMING ACTION] ${action}`, params);
+    console.log(`📡 [INCOMING ACTION] ${action}`, params.notes ? { ...params, notes: `[${params.notes.length} notes]` } : params);
     try {
         switch (action) {
             case "play":
@@ -616,9 +727,252 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
             case "replace_notes": {
                 const clip = await ableton.song.view.get("detail_clip");
                 if (!clip || !(await clip.get("is_midi_clip"))) throw new Error("No MIDI clip selected");
-                const notes = params.notes; // Array of {pitch, start_time, duration, velocity, muted}
+                const notes = normalizeMidiNotesForClip(params.notes);
                 await clip.setNotes(notes);
                 break;
+            }
+            case "get_device_parameters": {
+                const dTrack = await getTargetTrack(params.track_name);
+                const dDevs = await dTrack.get("devices");
+                const result = [];
+                for (const dev of dDevs) {
+                    if (params.device_name && !normalizeText(dev.raw.name).includes(normalizeText(params.device_name))) {
+                        continue;
+                    }
+                    const dParams = await dev.get("parameters");
+                    const pList = [];
+                    for (const p of dParams.slice(0, 64)) {
+                        try {
+                            pList.push({
+                                name: p.raw.name,
+                                value: p.raw.value,
+                                min: await p.get("min"),
+                                max: await p.get("max"),
+                            });
+                        } catch (_) {}
+                    }
+                    result.push({ device: dev.raw.name, parameters: pList });
+                }
+                return res.json({ status: "success", data: result });
+            }
+            case "build_midi_part": {
+                const trackName = params.track_name || "AI Part";
+                const reuseTrack = params.reuse_track !== false;
+                let targetTrack = null;
+
+                if (reuseTrack) {
+                    const existingTracks = await ableton.song.get("tracks");
+                    for (const t of existingTracks) {
+                        const tName = await t.get("name");
+                        if (normalizeText(tName) === normalizeText(trackName)) {
+                            const hasMidi = await t.get("has_midi_input").catch(() => true);
+                            if (hasMidi) {
+                                targetTrack = t;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!targetTrack) {
+                    targetTrack = await ableton.song.createMidiTrack(-1);
+                    await targetTrack.set("name", trackName);
+                }
+
+                if (params.color_index !== undefined) {
+                    await targetTrack.set("color_index", parseInt(params.color_index, 10)).catch(() => {});
+                }
+
+                await ableton.song.view.set("selected_track", targetTrack.raw.id);
+
+                // Load Instrument / Soft Synth / Preset if requested
+                const existingDevs = await targetTrack.get("devices");
+                let loadedInstrumentName = existingDevs.length > 0 ? existingDevs[0].raw.name : null;
+
+                if (params.instrument_name && (!loadedInstrumentName || params.force_reload_instrument)) {
+                    const instCats = ["user_library", "instruments", "plugins", "drums", "sounds", "packs", "collections"];
+                    let loaded = await loadBrowserDeviceByCategories(params.instrument_name, instCats);
+                    if (!loaded && params.fallback_instrument) {
+                        console.log(`   🔄 [BUILD PART] '${params.instrument_name}' not found, falling back to '${params.fallback_instrument}'`);
+                        loaded = await loadBrowserDeviceByCategories(params.fallback_instrument, ["instruments", "drums", "sounds"]);
+                        if (loaded) loadedInstrumentName = params.fallback_instrument;
+                    } else if (loaded) {
+                        loadedInstrumentName = params.instrument_name;
+                    }
+                    if (loaded) {
+                        await new Promise((r) => setTimeout(r, 850));
+                    }
+                }
+
+                // Apply real-time synth parameters (zero-preset sound design!)
+                if (Array.isArray(params.device_parameters) && params.device_parameters.length > 0) {
+                    const updatedDevs = await targetTrack.get("devices");
+                    const primarySynth = updatedDevs[0];
+                    if (primarySynth) {
+                        await applyDeviceParameters(primarySynth, params.device_parameters);
+                    }
+                }
+
+                // Load & configure optional Audio FX Chain (Saturator, EQ Eight, Chorus-Ensemble, Reverb, Drum Buss, etc.)
+                if (Array.isArray(params.fx_chain)) {
+                    for (const fx of params.fx_chain) {
+                        if (!fx || !fx.name) continue;
+                        const currentDevs = await targetTrack.get("devices");
+                        const alreadyHas = currentDevs.some((d) => normalizeText(d.raw.name).includes(normalizeText(fx.name)));
+                        if (!alreadyHas) {
+                            const fxLoaded = await loadBrowserDeviceByCategories(fx.name, ["audio_effects", "plugins", "user_library"]);
+                            if (fxLoaded) await new Promise((r) => setTimeout(r, 550));
+                        }
+                        if (Array.isArray(fx.parameters) && fx.parameters.length > 0) {
+                            const afterDevs = await targetTrack.get("devices");
+                            const fxDev = [...afterDevs].reverse().find((d) => normalizeText(d.raw.name).includes(normalizeText(fx.name)));
+                            if (fxDev) await applyDeviceParameters(fxDev, fx.parameters);
+                        }
+                    }
+                }
+
+                // Set volume dB if requested
+                if (params.volume_db !== undefined) {
+                    try {
+                        const mixer = await targetTrack.get("mixer_device");
+                        const vol = await mixer.get("volume");
+                        await vol.set("value", dbToValue(parseFloat(params.volume_db)));
+                    } catch (_) {}
+                }
+
+                // Create or update MIDI clip in Session View slot
+                const clipLengthBeats = Math.max(4, parseFloat(params.clip_length_beats || 32));
+                const normalizedNotes = normalizeMidiNotesForClip(params.notes || []);
+                let clipSlots = await targetTrack.get("clip_slots");
+                let targetSlotIndex = params.scene_index !== undefined ? parseInt(params.scene_index, 10) : -1;
+
+                if (targetSlotIndex < 0) {
+                    // Find first empty slot, or slot 0 if overwrite_slot is true
+                    if (params.overwrite_slot) {
+                        targetSlotIndex = 0;
+                    } else {
+                        targetSlotIndex = clipSlots.findIndex((s) => !s.raw.has_clip);
+                        if (targetSlotIndex < 0) targetSlotIndex = 0;
+                    }
+                }
+
+                // Ensure enough scenes exist
+                while (targetSlotIndex >= clipSlots.length) {
+                    await ableton.song.createScene(-1);
+                    clipSlots = await targetTrack.get("clip_slots");
+                }
+
+                const targetSlot = clipSlots[targetSlotIndex];
+                if (targetSlot.raw.has_clip && params.overwrite_slot !== false) {
+                    try {
+                        await targetSlot.deleteClip();
+                        await new Promise((r) => setTimeout(r, 120));
+                    } catch (_) {}
+                }
+
+                // Re-fetch slot to avoid stale cache
+                clipSlots = await targetTrack.get("clip_slots");
+                const freshSlot = clipSlots[targetSlotIndex];
+                if (!freshSlot.raw.has_clip) {
+                    await freshSlot.createClip(clipLengthBeats);
+                    await new Promise((r) => setTimeout(r, 150));
+                }
+
+                const refreshedSlots = await targetTrack.get("clip_slots");
+                const clip = await refreshedSlots[targetSlotIndex].get("clip");
+                if (!clip) throw new Error("Failed to create or retrieve MIDI clip");
+
+                if (params.clip_name) {
+                    await clip.set("name", params.clip_name).catch(() => {});
+                }
+                if (normalizedNotes.length > 0) {
+                    await clip.setNotes(normalizedNotes);
+                }
+
+                // Select detail_clip so Ableton displays what was just written
+                await ableton.song.view.set("detail_clip", clip.raw.id).catch(() => {});
+
+                const shouldFire = params.fire_clip === true || (params.fire_if_playing !== false && (await ableton.song.get("is_playing")));
+                if (shouldFire) {
+                    await refreshedSlots[targetSlotIndex].fire().catch(() => {});
+                }
+
+                console.log(`   ✅ [BUILD PART] '${trackName}' (${loadedInstrumentName || "MIDI"}) -> ${normalizedNotes.length} notes (${clipLengthBeats} beats)`);
+                return res.json({
+                    status: "success",
+                    data: {
+                        track_name: trackName,
+                        instrument: loadedInstrumentName,
+                        notes_written: normalizedNotes.length,
+                        scene_index: targetSlotIndex,
+                    },
+                });
+            }
+            case "swap_drum_or_sound": {
+                const sTrack = await getTargetTrack(params.track_name);
+                await ableton.song.view.set("selected_track", sTrack.raw.id);
+                let swapped = false;
+                if (params.sound_query) {
+                    swapped = await loadBrowserDeviceByCategories(params.sound_query, ["user_library", "drums", "samples", "sounds", "packs"]);
+                    if (swapped) await new Promise((r) => setTimeout(r, 700));
+                }
+                // Apply punch / weight / tone shaping FX if requested (e.g. "もっと重いスネアにして")
+                if (params.enhance_weight) {
+                    const devs = await sTrack.get("devices");
+                    let drumBuss = devs.find((d) => normalizeText(d.raw.name).includes("drumbuss"));
+                    if (!drumBuss) {
+                        const loaded = await loadBrowserDeviceByCategories("Drum Buss", ["audio_effects"]);
+                        if (loaded) {
+                            await new Promise((r) => setTimeout(r, 550));
+                            const afterDevs = await sTrack.get("devices");
+                            drumBuss = afterDevs.find((d) => normalizeText(d.raw.name).includes("drumbuss"));
+                        }
+                    }
+                    if (drumBuss) {
+                        await applyDeviceParameters(drumBuss, [
+                            { parameter_name: "Drive", value: 0.45, normalized: true },
+                            { parameter_name: "Crunch", value: 0.35, normalized: true },
+                            { parameter_name: "Boom Amt", value: 0.5, normalized: true },
+                            { parameter_name: "Dry/Wet", value: 0.75, normalized: true },
+                        ]);
+                    }
+                }
+                return res.json({ status: "success", data: { swapped, enhanced: !!params.enhance_weight } });
+            }
+            case "import_audio_loop": {
+                const srcFile = params.file_path;
+                const trackName = params.track_name || "Sample Loop";
+                if (!srcFile || !fs.existsSync(srcFile)) {
+                    throw new Error(`Sample file not found: ${srcFile}`);
+                }
+                // Copy into ~/Music/Ableton/User Library/JINBEIBLETON_Samples so Ableton Browser can index it
+                const userLibDir = path.join(os.homedir(), "Music", "Ableton", "User Library", "JINBEIBLETON_Samples");
+                fs.mkdirSync(userLibDir, { recursive: true });
+                const baseName = path.basename(srcFile);
+                const destPath = path.join(userLibDir, baseName);
+                if (path.resolve(srcFile) !== path.resolve(destPath)) {
+                    fs.copyFileSync(srcFile, destPath);
+                }
+
+                const aTrack = await ableton.song.createAudioTrack(-1);
+                await aTrack.set("name", trackName);
+                if (params.color_index !== undefined) {
+                    await aTrack.set("color_index", parseInt(params.color_index, 10)).catch(() => {});
+                }
+                await ableton.song.view.set("selected_track", aTrack.raw.id);
+
+                // Give Ableton Browser a moment to notice the new file in User Library, then attempt load
+                await new Promise((r) => setTimeout(r, 600));
+                const stemName = path.parse(baseName).name;
+                const loadedInBrowser = await loadBrowserDeviceByCategories(stemName, ["user_library", "user_folders", "samples"]);
+                return res.json({
+                    status: "success",
+                    data: {
+                        track_name: trackName,
+                        staged_path: destPath,
+                        loaded_via_browser: loadedInBrowser,
+                    },
+                });
             }
             case "remove_notes": {
                 const clip = await ableton.song.view.get("detail_clip");
@@ -697,6 +1051,7 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
         console.error(`❌ [BRIDGE ERROR]`, e);
         return res.json({ status: "error", msg: e.message });
     }
+    });
 });
 
 async function init() {
