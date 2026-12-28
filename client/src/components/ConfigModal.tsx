@@ -10,7 +10,7 @@ interface ConfigModalProps {
 }
 
 const MODEL_SUGGESTIONS: Record<TeamProvider, string[]> = {
-    cloud_openai: ['gpt-6-3-astra', 'gpt-4o', 'o3-mini'],
+    cloud_openai: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-4.1', 'gpt-4o'],
     cloud_gemini: ['gemini-3-flash-preview', 'gemini-3.5-flash', 'gemini-3.5-pro'],
     cloud_claude: ['claude-sonnet-5-6', 'claude-opus-5-6', 'claude-3-5-sonnet-20241022'],
     cloud_deepseek: ['deepseek-chat', 'deepseek-reasoner'],
@@ -39,6 +39,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({ isOpen, focusedCar, on
 
     const [activeTab, setActiveTab] = useState<'team' | 'keys'>('team');
     const [availableModels, setAvailableModels] = useState<string[]>([]);
+    const [openaiModels, setOpenaiModels] = useState<string[]>([]);
     const [localOnline, setLocalOnline] = useState<boolean>(false);
     const [availableMics, setAvailableMics] = useState<MediaDeviceInfo[]>([]);
     const [learnedInfo, setLearnedInfo] = useState<{ count: number; bpmRange?: string; keys?: string[] }>({ count: 0 });
@@ -97,8 +98,29 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({ isOpen, focusedCar, on
             navigator.mediaDevices.enumerateDevices()
                 .then(devices => setAvailableMics(devices.filter(d => d.kind === 'audioinput')))
                 .catch(() => {});
+
+            if (openaiApiKey && openaiApiKey.trim()) {
+                fetch('https://api.openai.com/v1/models', {
+                    headers: { Authorization: `Bearer ${openaiApiKey.trim()}` }
+                })
+                    .then(res => res.json())
+                    .then(data => {
+                        if (Array.isArray(data.data)) {
+                            const skip = ['embed', 'tts', 'whisper', 'moderation', 'dall-e', 'image', 'realtime', 'transcribe', 'audio'];
+                            const ids = data.data
+                                .map((m: any) => String(m.id || ''))
+                                .filter((id: string) => id && !skip.some(s => id.toLowerCase().includes(s)))
+                                .sort()
+                                .reverse();
+                            if (ids.length > 0) {
+                                setOpenaiModels(Array.from(new Set(['gpt-6.3-astra', ...ids])));
+                            }
+                        }
+                    })
+                    .catch(() => {});
+            }
         }
-    }, [isOpen, localAiBaseUrl, localAiProvider]);
+    }, [isOpen, localAiBaseUrl, localAiProvider, openaiApiKey]);
 
     const handleProviderChange = (provider: 'ollama' | 'lm-studio' | 'custom') => {
         setLocalAiProvider(provider);
@@ -175,7 +197,9 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({ isOpen, focusedCar, on
                                     const isFocused = focusedCar === car.id;
                                     const suggestions = cfg.provider === 'local_ollama' && availableModels.length > 0
                                         ? availableModels
-                                        : MODEL_SUGGESTIONS[cfg.provider];
+                                        : (cfg.provider === 'cloud_openai' && openaiModels.length > 0
+                                            ? openaiModels
+                                            : MODEL_SUGGESTIONS[cfg.provider]);
 
                                     return (
                                         <div

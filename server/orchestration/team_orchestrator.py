@@ -152,44 +152,96 @@ async def call_llm_provider(
         api_key = (keys.get("openai") or "").strip()
         if not api_key:
             raise RuntimeError("OpenAI API Key not configured")
-        target_model = (model_name or "gpt-6-3-astra").strip()
+        target_model = (model_name or "gpt-6.3-astra").strip()
+        # Normalize v2.0.0 hyphen typo to official dot format
+        if target_model == "gpt-6-3-astra":
+            target_model = "gpt-6.3-astra"
+        elif target_model == "gpt-6-2-astra":
+            target_model = "gpt-6.2-astra"
+
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+
+        async def _call_openai_once(client: httpx.AsyncClient, mdl: str) -> Tuple[int, str]:
+            prefer_responses = any(k in mdl.lower() for k in ("astra", "gpt-6", "gpt-5", "o3", "o4"))
+
+            async def _via_responses() -> Tuple[int, str]:
+                r = await client.post(
+                    "https://api.openai.com/v1/responses",
+                    headers=headers,
+                    json={
+                        "model": mdl,
+                        "instructions": system_prompt,
+                        "input": user_prompt,
+                    },
+                )
+                if r.status_code == 200:
+                    d = r.json()
+                    if d.get("output_text"):
+                        return 200, d["output_text"].strip()
+                    for item in d.get("output", []):
+                        for c in item.get("content", []):
+                            if c.get("text"):
+                                return 200, c["text"].strip()
+                return r.status_code, r.text
+
+            async def _via_chat() -> Tuple[int, str]:
+                r = await client.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": mdl,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    },
+                )
+                if r.status_code == 200:
+                    return 200, r.json()["choices"][0]["message"]["content"].strip()
+                return r.status_code, r.text
+
+            first_fn, second_fn = (_via_responses, _via_chat) if prefer_responses else (_via_chat, _via_responses)
+            st1, txt1 = await first_fn()
+            if st1 == 200:
+                return 200, txt1
+            st2, txt2 = await second_fn()
+            if st2 == 200:
+                return 200, txt2
+            return st1, txt1
+
         async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": target_model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
-            )
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"].strip()
-            # Fallback to OpenAI Responses API for newer frontier reasoning endpoints
-            r2 = await client.post(
-                "https://api.openai.com/v1/responses",
-                headers=headers,
-                json={
-                    "model": target_model,
-                    "instructions": system_prompt,
-                    "input": user_prompt,
-                },
-            )
-            if r2.status_code == 200:
-                d2 = r2.json()
-                if d2.get("output_text"):
-                    return d2["output_text"].strip()
-                for item in d2.get("output", []):
-                    for c in item.get("content", []):
-                        if c.get("text"):
-                            return c["text"].strip()
-            raise RuntimeError(f"OpenAI Error ({resp.status_code}): {resp.text[:180]}")
+            status_code, body_or_text = await _call_openai_once(client, target_model)
+            if status_code == 200:
+                return body_or_text
+
+            # If 404 (model_not_found or tier not yet unlocked for this key), discover best accessible model on this key!
+            if status_code == 404 or "does not exist" in body_or_text or "model_not_found" in body_or_text:
+                try:
+                    m_resp = await client.get("https://api.openai.com/v1/models", headers=headers, timeout=10.0)
+                    if m_resp.status_code == 200:
+                        avail_ids = [m.get("id", "") for m in (m_resp.json().get("data") or []) if m.get("id")]
+                        # Exclude audio-only/tts/embedding/moderation/whisper endpoints
+                        skip_tokens = ("embed", "tts", "whisper", "moderation", "dall-e", "image", "realtime", "transcribe", "audio")
+                        chat_ids = [mid for mid in avail_ids if not any(sk in mid.lower() for sk in skip_tokens)]
+                        priority_prefixes = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6", "gpt-5", "gpt-4.1", "gpt-4o"]
+                        chosen_fallback = None
+                        for pref in priority_prefixes:
+                            matches = sorted([mid for mid in chat_ids if mid.lower().startswith(pref)], reverse=True)
+                            if matches:
+                                chosen_fallback = matches[0]
+                                break
+                        if chosen_fallback and chosen_fallback != target_model:
+                            print(f"🔄 [OPENAI] '{target_model}' unavailable on this key; using accessible model '{chosen_fallback}'")
+                            st_fb, txt_fb = await _call_openai_once(client, chosen_fallback)
+                            if st_fb == 200:
+                                return txt_fb
+                except Exception as disc_err:
+                    print(f"⚠️ [OPENAI MODEL DISCOVERY] {disc_err}")
+
+            raise RuntimeError(f"OpenAI Error ({status_code}): {body_or_text[:180]}")
 
     elif provider == "cloud_claude":
         api_key = (keys.get("claude") or "").strip()
@@ -351,7 +403,7 @@ async def resolve_active_team(
 
     # Default car layout if frontend didn't send custom teamCars yet
     default_cars = {
-        "red": {"provider": "cloud_openai", "model": "gpt-6-3-astra", "role": "beat_and_riff", "enabled": True},
+        "red": {"provider": "cloud_openai", "model": "gpt-6.3-astra", "role": "beat_and_riff", "enabled": True},
         "yellow": {"provider": "cloud_gemini", "model": "gemini-3-flash-preview", "role": "harmony_and_melody", "enabled": True},
         "blue": {"provider": "cloud_claude", "model": "claude-sonnet-5-6", "role": "synth_and_strings", "enabled": True},
         "tractor": {"provider": "local_ollama", "model": local_cfg.get("model", "gemma4:latest"), "role": "samples_and_utility", "enabled": True},
@@ -376,7 +428,7 @@ async def resolve_active_team(
     if not active:
         fallback_order = [
             ("yellow", "cloud_gemini", "gemini-3-flash-preview"),
-            ("red", "cloud_openai", "gpt-6-3-astra"),
+            ("red", "cloud_openai", "gpt-6.3-astra"),
             ("blue", "cloud_claude", "claude-sonnet-5-6"),
             ("tractor", "cloud_deepseek", "deepseek-chat"),
             ("tractor", "local_ollama", local_cfg.get("model", "gemma4:latest")),
@@ -558,23 +610,41 @@ async def run_team_session(
     })
     await broadcast_fn({"type": "STATUS", "msg": ">>> 🐶 JINBEI & TEAM: DESIGNING SONG BLUEPRINT..."})
 
+    # Determine whether BPM is allowed to change:
+    # NEVER change BPM on arrangement/addition requests or unless user explicitly specified a numeric BPM!
+    explicit_bpm_match = re.search(
+        r"(?:bpm|テンポ)\s*(?:を|は|:|=)?\s*(\d{2,3}(?:\.\d+)?)|(\d{2,3}(?:\.\d+)?)\s*(?:bpm)",
+        t_low,
+    )
+    is_arrange_request = any(
+        k in t_low for k in ["アレンジ", "追加", "足して", "重ねて", "今の曲", "開いてる曲", "この曲", "合わせて", "arrange"]
+    )
+    if explicit_bpm_match and not is_arrange_request:
+        req_bpm = float(explicit_bpm_match.group(1) or explicit_bpm_match.group(2))
+        locked_bpm = req_bpm if 40.0 <= req_bpm <= 260.0 else current_bpm
+        allow_bpm_change = True
+    else:
+        locked_bpm = current_bpm
+        allow_bpm_change = False
+
     # Step 1: Compact Blueprint Planning (Token-minimal JSON!)
     planner_sys = (
         "You are Jinbei's Chief Music Architect for Ableton Live. "
         "Design a cohesive, concise JSON track plan for the user's request.\n"
-        f"Current Ableton State: BPM={current_bpm}, Key={current_key}.\n"
+        f"Current Ableton State: BPM={locked_bpm}, Key={current_key}.\n"
         f"{synths_line}\n"
         f"{habit_prompt}\n"
         "RULES:\n"
         "1. Output ONLY valid JSON. No markdown prose.\n"
-        "2. Keep bars=8 (32 beats) unless user asks for 4 bars (16 beats).\n"
-        "3. Choose 1 to 4 parts depending on the request (e.g., if user only asks for drums, 1 part 'drums'; "
-        "if bass riff, 1 part 'bass'; if a full song/beat/chill hiphop/film score, 3-4 parts: drums, bass, chords/strings, lead or sample_loop).\n"
-        "4. For 'instrument', pick an installed synth/device from Available Instruments (e.g. 'Drum Rack', 'Serum', 'Serum 2', 'Wavetable', 'Drift', 'Electric', 'Operator'), "
+        f"2. CRITICAL: Set \"bpm\" to EXACTLY {locked_bpm}. Do NOT alter the song's BPM!\n"
+        "3. Keep bars=8 (32 beats) unless user asks for 4 bars (16 beats).\n"
+        "4. Choose 1 to 4 parts depending on the request (e.g., if user only asks for drums, 1 part 'drums'; "
+        "if bass riff, 1 part 'bass'; if an arrangement/full beat/chill hiphop/film score, 2-4 parts: drums, bass, chords/strings, lead or sample_loop).\n"
+        "5. For 'instrument', pick an installed synth/device from Available Instruments (e.g. 'Drum Rack', 'Serum', 'Serum 2', 'Wavetable', 'Drift', 'Electric', 'Operator'), "
         "and set 'patch_style' from ['drums_punch', 'reese_bass', 'sub_bass', 'chill_keys', 'dramatic_strings', 'lush_pad', 'synth_lead'].\n"
-        "5. Only include a part with type='sample_loop' if audio loop/Splice sample fits (e.g. chill hiphop loop, top loop, kick loop).\n"
+        "6. Only include a part with type='sample_loop' if audio loop/Splice sample fits (e.g. chill hiphop loop, top loop, kick loop).\n"
         "JSON SCHEMA:\n"
-        '{"bpm": 172, "key": "F Minor", "bars": 8, "chord_summary": "Fm7 - DbMaj7 - Bbm7 - C7", '
+        f'{{"bpm": {locked_bpm}, "key": "{current_key}", "bars": 8, "chord_summary": "Fm7 - DbMaj7 - Bbm7 - C7", '
         '"sections": ["Intro", "Main"], '
         '"parts": ['
         '{"part_id": "drums", "type": "midi", "track_name": "DnB Drums", "instrument": "Drum Rack", "patch_style": "drums_punch", "is_drum": true, "is_strings": false, "brief": "2-step punchy DnB kick(36), heavy snare(38) on beat 2 & 4, ghost snares, fast hats(42)"},'
@@ -600,7 +670,7 @@ async def run_team_session(
         is_chill = any(k in t_low for k in ["chill", "hiphop", "ヒップホップ", "lo-fi", "lofi"])
         is_score = any(k in t_low for k in ["劇伴", "ドラマ", "ストリングス", "strings", "オーケストラ"])
         plan = {
-            "bpm": 172 if is_dnb else (84 if is_chill else (96 if is_score else current_bpm)),
+            "bpm": locked_bpm,
             "key": current_key or "C Minor",
             "bars": 8,
             "chord_summary": "i - VI - III - VII",
@@ -617,7 +687,8 @@ async def run_team_session(
             ),
         }
 
-    target_bpm = float(plan.get("bpm") or current_bpm or 120.0)
+    # Strictly preserve current Ableton BPM unless user explicitly asked for a new numeric BPM!
+    target_bpm = locked_bpm if not allow_bpm_change else float(plan.get("bpm") or locked_bpm)
     target_key = str(plan.get("key") or current_key or "C Minor")
     bars = max(4, min(16, int(plan.get("bars") or 8)))
     clip_beats = float(bars * 4)
@@ -728,16 +799,34 @@ async def run_team_session(
         )
         part_user = f"Track: {part.get('track_name')} | Instrument: {part.get('instrument')} | Brief: {part.get('brief')} | Request: {prompt_text}"
 
-        raw = await call_llm_provider(
-            agent["provider"],
-            agent["model"],
-            part_sys,
-            part_user,
-            keys,
-            local_cfg,
-            max_tokens=1600,
-        )
-        parsed = extract_json_object(raw)
+        try:
+            raw = await call_llm_provider(
+                agent["provider"],
+                agent["model"],
+                part_sys,
+                part_user,
+                keys,
+                local_cfg,
+                max_tokens=1600,
+            )
+            parsed = extract_json_object(raw)
+        except Exception as primary_err:
+            # Cross-car failover: if this car's provider failed and another active car exists, let a teammate cover it!
+            other_agents = [a for cid_other, a in active_team.items() if cid_other != car_id]
+            if not other_agents:
+                raise primary_err
+            backup = other_agents[0]
+            print(f"🔄 [TEAM FAILOVER] {car_id} failed ({primary_err}); teammate {backup['car_id']} ({backup['provider']}) covering!")
+            raw = await call_llm_provider(
+                backup["provider"],
+                backup["model"],
+                part_sys,
+                part_user,
+                keys,
+                local_cfg,
+                max_tokens=1600,
+            )
+            parsed = extract_json_object(raw)
         raw_notes = parsed.get("notes") if isinstance(parsed, dict) else parsed
 
         cleaned_notes: List[Dict[str, Any]] = []
@@ -826,8 +915,8 @@ async def run_team_session(
         except Exception as br_err:
             part_errors.append(f"Bridge(8005)接続不可: {br_err}")
 
-        # Sync BPM if blueprint changed it significantly
-        if not part_errors and abs(target_bpm - current_bpm) >= 1.0:
+        # Only change Ableton BPM if user explicitly asked for a numeric BPM change!
+        if not part_errors and allow_bpm_change and abs(target_bpm - current_bpm) >= 0.5:
             await bridge.post(
                 "http://localhost:8005/api/v1/ableton/execute",
                 json={"action": "set_bpm", "params": {"bpm": target_bpm}},

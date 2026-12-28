@@ -90,7 +90,7 @@ interface AppState {
 const DEFAULT_TEAM_CARS: TeamCarsMap = {
     red: {
         provider: 'cloud_openai',
-        model: 'gpt-6-3-astra',
+        model: 'gpt-6.3-astra',
         role: 'DRUMS & RIFF',
         enabled: true,
     },
@@ -202,6 +202,19 @@ export const useAppState = create<AppState>()(
         }),
         {
             name: 'cockpit-storage',
+            merge: (persistedState: any, currentState) => {
+                const merged = { ...currentState, ...(persistedState || {}) };
+                if (merged.teamCars) {
+                    const fixedCars = { ...merged.teamCars };
+                    (['red', 'yellow', 'blue', 'tractor'] as const).forEach((cid) => {
+                        if (fixedCars[cid] && fixedCars[cid].model === 'gpt-6-3-astra') {
+                            fixedCars[cid] = { ...fixedCars[cid], model: 'gpt-6.3-astra' };
+                        }
+                    });
+                    merged.teamCars = fixedCars;
+                }
+                return merged;
+            },
             partialize: (state) => ({
                 language: state.language,
                 geminiApiKey: state.geminiApiKey,
