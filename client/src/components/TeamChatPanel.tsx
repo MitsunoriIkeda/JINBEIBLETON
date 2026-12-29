@@ -29,6 +29,7 @@ const SPEAKER_COLORS: Record<string, string> = {
 
 const PHASE_BADGES: Record<string, { label: string; bg: string }> = {
     kickoff: { label: '監督', bg: 'rgba(255, 216, 77, 0.22)' },
+    listen: { label: '🎧 視聴解析', bg: 'rgba(255, 95, 195, 0.28)' },
     strategy: { label: '作戦会議', bg: 'rgba(255, 238, 51, 0.2)' },
     compose: { label: '制作連携', bg: 'rgba(68, 212, 255, 0.2)' },
     qa: { label: '自己検品', bg: 'rgba(0, 255, 150, 0.24)' },

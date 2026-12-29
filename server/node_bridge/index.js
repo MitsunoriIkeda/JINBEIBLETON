@@ -587,6 +587,161 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 }
                 return res.json({ status: "success", data: cueList });
             }
+            case "inspect_section_context": {
+                const allTracks = await ableton.song.get("tracks", false);
+                const placement = await resolveArrangementPlacement(params.start_beat);
+                let secStart = placement.startBeat;
+                const secDur = Math.max(4, parseFloat(params.duration_beats || 32));
+
+                // If start_beat wasn't explicitly fixed and no arrangement clip overlaps secStart, locate first active clip region
+                if (params.start_beat === undefined || params.start_beat === null) {
+                    let hasOverlapAtStart = false;
+                    let earliestBeat = null;
+                    for (const tr of allTracks) {
+                        const isMuted = await tr.get("mute").catch(() => false);
+                        if (isMuted) continue;
+                        const aClips = await tr.get("arrangement_clips", false).catch(() => []);
+                        for (const ac of aClips) {
+                            const cs = parseFloat(ac.raw.start_time ?? 0);
+                            const ce = parseFloat(ac.raw.end_time ?? 0);
+                            if (earliestBeat === null || cs < earliestBeat) earliestBeat = cs;
+                            if (ce > secStart && cs < secStart + secDur) hasOverlapAtStart = true;
+                        }
+                    }
+                    if (!hasOverlapAtStart && earliestBeat !== null) {
+                        secStart = Math.max(0, Math.floor(earliestBeat / 4) * 4);
+                    }
+                }
+
+                const secEnd = secStart + secDur;
+                const midiTracks = [];
+                const audioClips = [];
+
+                // 1. Scan Arrangement View clips overlapping [secStart, secEnd]
+                for (const tr of allTracks) {
+                    const isMuted = await tr.get("mute").catch(() => false);
+                    if (isMuted) continue;
+                    const tName = await tr.get("name").catch(() => "Track");
+                    const aClips = await tr.get("arrangement_clips", false).catch(() => []);
+                    const trackNotes = [];
+
+                    for (const ac of aClips) {
+                        if (ac.raw.muted) continue;
+                        const cStart = parseFloat(ac.raw.start_time ?? 0);
+                        const cEnd = parseFloat(ac.raw.end_time ?? 0);
+                        if (cEnd <= secStart + 0.05 || cStart >= secEnd - 0.05) continue;
+
+                        if (ac.raw.is_midi_clip) {
+                            const rawNotes = await ac.getNotes(0, 0, 9999, 128).catch(() => []);
+                            const looping = await ac.get("looping").catch(() => false);
+                            const lStart = parseFloat(await ac.get("loop_start").catch(() => 0));
+                            const lEnd = parseFloat(await ac.get("loop_end").catch(() => (cEnd - cStart)));
+                            const loopSpan = Math.max(1, lEnd - lStart);
+                            const clipSpan = Math.max(1, cEnd - cStart);
+                            const repeats = looping ? Math.ceil(clipSpan / loopSpan) : 1;
+
+                            for (let rep = 0; rep < repeats; rep++) {
+                                for (const n of rawNotes) {
+                                    const nStartInClip = parseFloat(n.time ?? n.start_time ?? 0) + (rep * loopSpan);
+                                    if (nStartInClip >= clipSpan) continue;
+                                    const absBeat = cStart + nStartInClip;
+                                    if (absBeat >= secStart - 0.05 && absBeat < secEnd) {
+                                        trackNotes.push({
+                                            pitch: n.pitch,
+                                            time: Math.max(0, Number((absBeat - secStart).toFixed(4))),
+                                            duration: parseFloat(n.duration ?? 0.5),
+                                            velocity: n.velocity ?? 90,
+                                        });
+                                    }
+                                }
+                            }
+                        } else if (ac.raw.is_audio_clip) {
+                            const fPath = await ac.get("file_path").catch(() => "");
+                            const sMarker = parseFloat(await ac.get("start_marker").catch(() => 0));
+                            if (fPath) {
+                                audioClips.push({
+                                    track_name: tName,
+                                    clip_name: ac.raw.name || "",
+                                    file_path: fPath,
+                                    start_time: cStart,
+                                    end_time: cEnd,
+                                    start_marker: sMarker,
+                                });
+                            }
+                        }
+                    }
+
+                    if (trackNotes.length > 0) {
+                        midiTracks.push({ track_name: tName, notes: trackNotes });
+                    }
+                }
+
+                // 2. Fallback to Session View active/first clips if Arrangement had nothing in range
+                if (midiTracks.length === 0 && audioClips.length === 0) {
+                    for (const tr of allTracks) {
+                        const isMuted = await tr.get("mute").catch(() => false);
+                        if (isMuted) continue;
+                        const tName = await tr.get("name").catch(() => "Track");
+                        const slots = await tr.get("clip_slots", false).catch(() => []);
+                        const activeSlot = slots.find((s) => s.raw.is_playing && s.raw.has_clip) || slots.find((s) => s.raw.has_clip);
+                        if (!activeSlot) continue;
+                        const sClip = await activeSlot.get("clip", false).catch(() => null);
+                        if (!sClip) continue;
+
+                        if (sClip.raw.is_midi_clip) {
+                            const rawNotes = await sClip.getNotes(0, 0, secDur, 128).catch(() => []);
+                            if (rawNotes.length > 0) {
+                                midiTracks.push({
+                                    track_name: tName,
+                                    notes: rawNotes.map((n) => ({
+                                        pitch: n.pitch,
+                                        time: parseFloat(n.time ?? n.start_time ?? 0),
+                                        duration: parseFloat(n.duration ?? 0.5),
+                                        velocity: n.velocity ?? 90,
+                                    })),
+                                });
+                            }
+                        } else if (sClip.raw.is_audio_clip) {
+                            const fPath = await sClip.get("file_path").catch(() => "");
+                            if (fPath) {
+                                audioClips.push({
+                                    track_name: tName,
+                                    clip_name: sClip.raw.name || "",
+                                    file_path: fPath,
+                                    start_time: secStart,
+                                    end_time: secEnd,
+                                    start_marker: 0,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // 3. Optional brief studio audition so the producer hears Ableton play the section while AI listens!
+                if (params.audition === true) {
+                    try {
+                        const wasPlaying = await ableton.song.get("is_playing").catch(() => false);
+                        if (!wasPlaying) {
+                            await ableton.song.set("current_song_time", secStart).catch(() => {});
+                            await ableton.song.set("is_playing", true).catch(() => {});
+                            setTimeout(() => {
+                                ableton.song.set("is_playing", false).catch(() => {});
+                            }, 2800);
+                        }
+                    } catch (_) {}
+                }
+
+                console.log(`   🎧 [LISTEN SECTION] Beat ${secStart}..${secEnd}: ${midiTracks.length} MIDI tracks, ${audioClips.length} Audio stems`);
+                return res.json({
+                    status: "success",
+                    data: {
+                        start_beat: secStart,
+                        duration_beats: secDur,
+                        midi_tracks: midiTracks,
+                        audio_clips: audioClips,
+                    },
+                });
+            }
             case "set_marker": {
                 const time = parseFloat(params.time || 0);
                 const name = params.name || "Marker";

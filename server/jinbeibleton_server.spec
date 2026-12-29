@@ -73,6 +73,7 @@ hiddenimports += [
     'orchestration.als_engine',
     'orchestration.sample_hunter',
     'orchestration.articulation_engine',
+    'orchestration.section_listener',
     'orchestration.team_orchestrator',
 ]
 

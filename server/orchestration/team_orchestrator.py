@@ -26,6 +26,11 @@ from orchestration.articulation_engine import (
     get_patch_recipe,
 )
 from orchestration.sample_hunter import hunt_sample
+from orchestration.section_listener import (
+    has_listen_intent,
+    listen_and_analyze_section,
+    split_listen_and_target_clauses,
+)
 
 try:
     from google import genai
@@ -931,6 +936,7 @@ def is_team_composition_intent(text: str) -> bool:
         "無音部分", "無音カット", "無音を削除", "splice", "スプライス", "組んで",
         "トラックを足して", "パートを追加", "重ねて", "サイドチェイン", "sidechain",
         "オートメーション", "automation", "フィルターを動か", "展開", "構成", "イントロから",
+        "聞いて", "聴いて", "視聴", "コード進行に合う", "コードに合わせて", "コードに合う",
     ]
     return any(kw in t for kw in team_keywords)
 
@@ -1099,9 +1105,13 @@ async def run_team_session(
     # Open a fresh AI Studio Chat session on the frontend
     await broadcast_fn({"type": "TEAM_CHAT_SESSION_START", "prompt": prompt_text})
 
-    # Fetch Ableton Cue Points (Markers) & resolve ALL requested sections (e.g. "1Aとイントロと1Bを作って" -> [Intro, 1A, 1B]!)
+    # Fetch Ableton Cue Points (Markers) & handle optional "Listen first, then adapt!" intent!
     cue_points: List[Dict[str, Any]] = []
     target_sections: List[Dict[str, Any]] = []
+    listen_mode = has_listen_intent(prompt_text)
+    listen_ref_section: Optional[Dict[str, Any]] = None
+    listened_harmony_report: Optional[Dict[str, Any]] = None
+
     try:
         async with httpx.AsyncClient(timeout=4.0) as cue_cli:
             cue_resp = await cue_cli.post(
@@ -1114,9 +1124,76 @@ async def run_team_session(
     except Exception as cue_err:
         print(f"⚠️ [MARKERS] Could not fetch cue points: {cue_err}")
 
-    target_sections = resolve_target_sections_from_prompt(prompt_text, cue_points, default_bars=8)
+    if listen_mode:
+        listen_clause, target_clause = split_listen_and_target_clauses(prompt_text)
+        if listen_clause:
+            l_matches = resolve_target_sections_from_prompt(listen_clause, cue_points, default_bars=8)
+            if l_matches:
+                # Only use existing cue points for listening (don't invent a blank marker to listen to!)
+                existing_l = [s for s in l_matches if not s.get("needs_marker")]
+                listen_ref_section = existing_l[0] if existing_l else l_matches[0]
+            target_sections = resolve_target_sections_from_prompt(target_clause, cue_points, default_bars=8)
+            if not target_sections and listen_ref_section and not listen_ref_section.get("needs_marker"):
+                target_sections = [listen_ref_section]
+        else:
+            all_sec_matches = resolve_target_sections_from_prompt(prompt_text, cue_points, default_bars=8)
+            existing_only = [s for s in all_sec_matches if not s.get("needs_marker")]
+            if existing_only:
+                listen_ref_section = existing_only[0]
+            target_sections = all_sec_matches
+    else:
+        target_sections = resolve_target_sections_from_prompt(prompt_text, cue_points, default_bars=8)
+
     is_multi_section = len(target_sections) >= 2
     matched_marker = target_sections[0] if len(target_sections) == 1 else None
+
+    # --- PHASE 0: STUDIO SECTION LISTENING & MULTIMODAL CHORD EXTRACTION ---
+    if listen_mode:
+        listen_label = str(listen_ref_section.get("name")) if (listen_ref_section and not listen_ref_section.get("needs_marker")) else "現在のセクション"
+        l_start = float(listen_ref_section["start_beat"]) if (listen_ref_section and not listen_ref_section.get("needs_marker")) else None
+        l_beats = float(listen_ref_section["beats"]) if (listen_ref_section and not listen_ref_section.get("needs_marker")) else 32.0
+        want_audition = any(k in t_low for k in ["聞いて", "聴いて", "視聴", "きいて"])
+
+        listener_preview_car = next(
+            (cid for cid, cfg in active_team.items() if cfg["provider"] in ("cloud_openai", "cloud_gemini")),
+            lead_car_id,
+        )
+        await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": [listener_preview_car]})
+        await broadcast_fn({
+            "type": "DOG_ADVICE",
+            "advice": f"🎧 まずは『{listen_label}』を聴いて、コード進行とサウンドの雰囲気を解析するワン！耳を澄ませるワン〜！🐕",
+        })
+        await broadcast_fn({"type": "STATUS", "msg": f">>> 🎧 LISTENING TO '{listen_label}' & ANALYZING CHORDS..."})
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as l_cli:
+                insp_resp = await l_cli.post(
+                    "http://localhost:8005/api/v1/ableton/execute",
+                    json={
+                        "action": "inspect_section_context",
+                        "params": {
+                            "start_beat": l_start,
+                            "duration_beats": l_beats,
+                            "audition": want_audition,
+                        },
+                    },
+                )
+                insp_data = (insp_resp.json().get("data") or {})
+                listened_harmony_report = await listen_and_analyze_section(
+                    section_name=listen_label,
+                    bpm=current_bpm,
+                    current_key=current_key,
+                    section_start_beat=float(insp_data.get("start_beat") or 0.0),
+                    section_duration_beats=float(insp_data.get("duration_beats") or l_beats),
+                    midi_tracks=insp_data.get("midi_tracks") or [],
+                    audio_clips=insp_data.get("audio_clips") or [],
+                    active_team=active_team,
+                    keys=keys,
+                )
+                if listened_harmony_report.get("detected_key"):
+                    current_key = str(listened_harmony_report["detected_key"])
+        except Exception as listen_err:
+            print(f"⚠️ [SECTION LISTEN] {listen_err}")
 
     marker_context_line = ""
     if is_multi_section:
@@ -1165,6 +1242,17 @@ async def run_team_session(
         to_label="ALL AI CARS",
         phase="kickoff",
     )
+    if listened_harmony_report and listened_harmony_report.get("studio_comment"):
+        l_cid = str(listened_harmony_report.get("listener_car_id") or lead_car_id)
+        await emit_team_chat(
+            broadcast_fn,
+            speaker_id=l_cid,
+            speaker_name=CAR_DISPLAY_NAMES.get(l_cid, l_cid),
+            model_label=str(listened_harmony_report.get("listener_model") or ""),
+            text=str(listened_harmony_report["studio_comment"]),
+            to_label="チーム全員",
+            phase="listen",
+        )
     await broadcast_fn({"type": "STATUS", "msg": ">>> 🐶 JINBEI & TEAM: AI ROUNDTABLE & BLUEPRINT..."})
 
     # Determine whether BPM is allowed to change:
@@ -1184,11 +1272,19 @@ async def run_team_session(
         locked_bpm = current_bpm
         allow_bpm_change = False
 
+    listened_chord_line = ""
+    if listened_harmony_report and listened_harmony_report.get("chord_summary"):
+        listened_chord_line = (
+            f"LISTENED REFERENCE CHORD PROGRESSION (MUST FOLLOW THIS HARMONY): "
+            f"{listened_harmony_report['chord_summary']} (Key: {current_key}).\n"
+        )
+
     # Step 1: Compact Blueprint Planning + AI Roundtable Strategy Discussion!
     planner_sys = (
         "You are Jinbei's Chief Music Architect leading a Multi-AI Producer Team for Ableton Live.\n"
         f"Active AI Team Roster: {roster_for_llm}\n"
         f"Current Ableton State: BPM={locked_bpm}, Key={current_key}.\n"
+        f"{listened_chord_line}"
         f"{marker_context_line}"
         f"{synths_line}\n"
         f"{presets_line}\n"
@@ -1276,7 +1372,11 @@ async def run_team_session(
     else:
         bars = max(4, min(16, int(plan.get("bars") or 8)))
     clip_beats = float(bars * 4)
-    chord_summary = str(plan.get("chord_summary") or "")
+    chord_summary = str(
+        (listened_harmony_report or {}).get("chord_summary")
+        or plan.get("chord_summary")
+        or ""
+    )
     parts: List[Dict[str, Any]] = plan.get("parts") or []
     allowed_pcs = get_allowed_pitch_classes(target_key)
 
