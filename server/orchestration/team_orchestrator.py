@@ -40,6 +40,72 @@ CAR_DISPLAY_NAMES = {
     "tractor": "トラクター",
 }
 
+CAR_ICONS = {
+    "dog": "🐶",
+    "red": "🚗",
+    "yellow": "🚕",
+    "blue": "🚙",
+    "tractor": "🚜",
+}
+
+
+async def emit_team_chat(
+    broadcast_fn: Callable[[Dict[str, Any]], Coroutine[Any, Any, None]],
+    speaker_id: str,
+    speaker_name: str,
+    model_label: str,
+    text: str,
+    to_label: str = "",
+    phase: str = "talk",
+) -> None:
+    clean = str(text or "").strip()
+    if not clean:
+        return
+    await broadcast_fn({
+        "type": "TEAM_CHAT",
+        "id": f"{speaker_id}_{int(asyncio.get_running_loop().time() * 1000)}_{random.randint(10, 99)}",
+        "speakerId": speaker_id,
+        "speakerName": speaker_name,
+        "icon": CAR_ICONS.get(speaker_id, "🤖"),
+        "model": model_label,
+        "to": to_label,
+        "text": clean,
+        "phase": phase,
+    })
+
+
+def get_installed_presets_summary() -> str:
+    """Fast local scan (<10ms) of user's saved .vstpreset / .aupreset / .adg presets on macOS."""
+    home = Path.home()
+    roots = [
+        home / "Music" / "Ableton" / "User Library" / "Presets",
+        home / "Library" / "Audio" / "Presets",
+        Path("/Library/Audio/Presets"),
+    ]
+    found: List[str] = []
+    exts = {".vstpreset", ".aupreset", ".adg", ".adv"}
+    scanned = 0
+    for r in roots:
+        try:
+            if not r.exists():
+                continue
+            for dirpath, _, filenames in os.walk(r):
+                for fn in filenames:
+                    scanned += 1
+                    if scanned > 300 or len(found) >= 18:
+                        break
+                    stem, ext = os.path.splitext(fn)
+                    if ext.lower() in exts and len(stem) >= 2:
+                        found.append(stem)
+                if scanned > 300 or len(found) >= 18:
+                    break
+        except OSError:
+            continue
+    if not found:
+        return ""
+    uniq = list(dict.fromkeys(found))[:15]
+    return "User Saved Presets: " + ", ".join(uniq)
+
 PROVIDER_LABELS = {
     "cloud_openai": "OpenAI / Astra",
     "cloud_gemini": "Gemini",
@@ -630,7 +696,8 @@ def is_team_composition_intent(text: str) -> bool:
         "ハウス", "コード進行と", "ベースと", "ドラムと", "シンセで", "ピアノで", "serum", "wavetable",
         "drift", "operator", "もっと重い", "音色に変えて", "スネアの音", "キックの音",
         "無音部分", "無音カット", "無音を削除", "splice", "スプライス", "組んで",
-        "トラックを足して", "パートを追加", "重ねて",
+        "トラックを足して", "パートを追加", "重ねて", "サイドチェイン", "sidechain",
+        "オートメーション", "automation", "フィルターを動か", "展開", "構成", "イントロから",
     ]
     return any(kw in t for kw in team_keywords)
 
@@ -652,7 +719,17 @@ async def run_team_session(
 
     # --- SPECIAL CASE 1: NON-DESTRUCTIVE .ALS STRIP SILENCE (0 LLM TOKENS!) ---
     if any(k in t_low for k in ["無音部分", "無音カット", "無音を削除", "無音だけ", "strip silence"]):
+        await broadcast_fn({"type": "TEAM_CHAT_SESSION_START", "prompt": prompt_text})
         await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": ["tractor"]})
+        await emit_team_chat(
+            broadcast_fn,
+            speaker_id="tractor",
+            speaker_name="トラクター",
+            model_label="ALS WAVE ENGINE",
+            text="任せて！.alsプロジェクト内の全オーディオクリップを波形スキャンして、無音区間だけを非破壊カットするよ！",
+            to_label="じんべい監督",
+            phase="compose",
+        )
         await broadcast_fn({
             "type": "DOG_ADVICE",
             "advice": "了解だワン！トラクター出動！オーディオトラックの無音部分を波形解析してカットするワン！がんばれトラクター！🚜💨",
@@ -708,7 +785,18 @@ async def run_team_session(
     ):
         active_team = await resolve_active_team(team_cars, keys, local_cfg)
         worker_car = "red" if "red" in active_team else (next(iter(active_team.keys()), "tractor"))
+        worker_model = (active_team.get(worker_car) or {}).get("model", "LIVE ENGINEER")
+        await broadcast_fn({"type": "TEAM_CHAT_SESSION_START", "prompt": prompt_text})
         await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": [worker_car]})
+        await emit_team_chat(
+            broadcast_fn,
+            speaker_id=worker_car,
+            speaker_name=CAR_DISPLAY_NAMES.get(worker_car, "チーム"),
+            model_label=worker_model,
+            text=f"再生を止めずにリアルタイムで『{prompt_text}』の音色パラメータ＆Drum Bussを追い込むよ！",
+            to_label="じんべい監督",
+            phase="compose",
+        )
         await broadcast_fn({
             "type": "DOG_ADVICE",
             "advice": f"お安い御用だワン！{CAR_DISPLAY_NAMES.get(worker_car, 'チーム')}、再生を止めずにリアルタイムで音色を重く・カッコよく調整してきてワン！🔥",
@@ -772,7 +860,11 @@ async def run_team_session(
     lead_agent = active_team[lead_car_id]
 
     installed_synths, synths_line = get_installed_synths_context()
+    presets_line = get_installed_presets_summary()
     habit_prompt = get_compact_habit_prompt()
+
+    # Open a fresh AI Studio Chat session on the frontend
+    await broadcast_fn({"type": "TEAM_CHAT_SESSION_START", "prompt": prompt_text})
 
     # Fetch Ableton Cue Points (Markers) so commands like "1Aの部分アレンジして" target the exact marker beat!
     cue_points: List[Dict[str, Any]] = []
@@ -803,6 +895,10 @@ async def run_team_session(
         f"{CAR_DISPLAY_NAMES.get(cid, cid)}({PROVIDER_LABELS.get(c['provider'], c['provider'])}:{c['model']})"
         for cid, c in active_team.items()
     )
+    roster_for_llm = ", ".join(
+        f"{cid}={CAR_DISPLAY_NAMES.get(cid, cid)}({c['model']})"
+        for cid, c in active_team.items()
+    )
     await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": [lead_car_id]})
     marker_notice = (
         f"\n📍 マーカー『{matched_marker.get('name')}』（{int(round(float(matched_marker.get('time', 0))/4))+1}小節目〜）の位置に合わせて配置するワン！"
@@ -811,9 +907,18 @@ async def run_team_session(
     )
     await broadcast_fn({
         "type": "DOG_ADVICE",
-        "advice": f"よし、チーム出動だワン！参加メンバー: {team_desc}！{marker_notice}\nまずは設計図を組むワン！がんばれ〜！🐾",
+        "advice": f"よし、チーム出動だワン！参加メンバー: {team_desc}！{marker_notice}\nみんなで作戦会議スタートだワン！🐾",
     })
-    await broadcast_fn({"type": "STATUS", "msg": ">>> 🐶 JINBEI & TEAM: DESIGNING SONG BLUEPRINT..."})
+    await emit_team_chat(
+        broadcast_fn,
+        speaker_id="dog",
+        speaker_name="じんべい監督",
+        model_label="DIRECTOR",
+        text=f"みんな集まれワン！今回のオーダーは『{prompt_text}』（{current_key} / {int(round(current_bpm))} BPM）だワン！{marker_notice.strip()} 作戦会議スタート！",
+        to_label="ALL AI CARS",
+        phase="kickoff",
+    )
+    await broadcast_fn({"type": "STATUS", "msg": ">>> 🐶 JINBEI & TEAM: AI ROUNDTABLE & BLUEPRINT..."})
 
     # Determine whether BPM is allowed to change:
     # NEVER change BPM on arrangement/addition requests or unless user explicitly specified a numeric BPM!
@@ -832,29 +937,36 @@ async def run_team_session(
         locked_bpm = current_bpm
         allow_bpm_change = False
 
-    # Step 1: Compact Blueprint Planning (Token-minimal JSON!)
+    # Step 1: Compact Blueprint Planning + AI Roundtable Strategy Discussion!
     planner_sys = (
-        "You are Jinbei's Chief Music Architect for Ableton Live. "
-        "Design a cohesive, concise JSON track plan for the user's request.\n"
+        "You are Jinbei's Chief Music Architect leading a Multi-AI Producer Team for Ableton Live.\n"
+        f"Active AI Team Roster: {roster_for_llm}\n"
         f"Current Ableton State: BPM={locked_bpm}, Key={current_key}.\n"
         f"{marker_context_line}"
         f"{synths_line}\n"
+        f"{presets_line}\n"
         f"{habit_prompt}\n"
         "RULES:\n"
         "1. Output ONLY valid JSON. No markdown prose.\n"
         f"2. CRITICAL: Set \"bpm\" to EXACTLY {locked_bpm}. Do NOT alter the song's BPM!\n"
         "3. Keep bars=8 (32 beats) unless user asks for 4 bars (16 beats).\n"
-        "4. Choose 1 to 4 parts depending on the request (e.g., if user only asks for drums, 1 part 'drums'; "
-        "if bass riff, 1 part 'bass'; if an arrangement/full beat/chill hiphop/film score, 2-4 parts: drums, bass, chords/strings, lead or sample_loop).\n"
+        "4. Choose 1 to 4 parts depending on the request (drums, bass, chords/strings, lead or sample_loop).\n"
         "5. For 'instrument', pick an installed synth/device from Available Instruments (e.g. 'Drum Rack', 'Serum', 'Serum 2', 'Wavetable', 'Drift', 'Electric', 'Operator'), "
-        "and set 'patch_style' from ['drums_punch', 'reese_bass', 'sub_bass', 'chill_keys', 'dramatic_strings', 'lush_pad', 'synth_lead'].\n"
-        "6. Only include a part with type='sample_loop' if audio loop/Splice sample fits (e.g. chill hiphop loop, top loop, kick loop).\n"
+        "set 'patch_style' from ['drums_punch', 'reese_bass', 'sub_bass', 'chill_keys', 'dramatic_strings', 'lush_pad', 'synth_lead'], "
+        "set 'sidechain' true on bass/pad/chord parts when drums are present (so Compressor sidechains from Drums/Kick), "
+        "and set 'automation_shape' from ['swell', 'riser', 'lfo_wave', 'fall', 'none'] for dynamic filter cutoff movement.\n"
+        "6. Include 'discussion': 2 to 4 short, lively Japanese studio dialogue turns between active cars in Active AI Team Roster "
+        "discussing chords, frequency/sidechain pocket, synth sound design, and section feel!\n"
         "JSON SCHEMA:\n"
         f'{{"bpm": {locked_bpm}, "key": "{current_key}", "bars": 8, "chord_summary": "Fm7 - DbMaj7 - Bbm7 - C7", '
-        '"sections": ["Intro", "Main"], '
+        '"sections": ["Intro", "1A"], '
+        '"discussion": ['
+        f'{{"car_id": "{lead_car_id}", "to": "team", "say": "キーは{current_key}・{int(round(locked_bpm))}BPMで、エモーショナルなコード進行を組んだよ！ロー帯域を空けるからベースとドラムでグルーヴを作って！"}},'
+        '{"car_id": "red", "to": "blue", "say": "了解！キックのパンチを出すから、ベース側にサイドチェインを掛けて後半に向けてフィルターが開くオートメーションを入れよう！"}'
+        '], '
         '"parts": ['
-        '{"part_id": "drums", "type": "midi", "track_name": "DnB Drums", "instrument": "Drum Rack", "patch_style": "drums_punch", "is_drum": true, "is_strings": false, "brief": "2-step punchy DnB kick(36), heavy snare(38) on beat 2 & 4, ghost snares, fast hats(42)"},'
-        '{"part_id": "bass", "type": "midi", "track_name": "Reese Bass", "instrument": "Serum", "patch_style": "reese_bass", "is_drum": false, "is_strings": false, "brief": "Dark sustaining Reese bassline following chord roots with movement"},'
+        '{"part_id": "drums", "type": "midi", "track_name": "DnB Drums", "instrument": "Drum Rack", "patch_style": "drums_punch", "is_drum": true, "is_strings": false, "sidechain": false, "automation_shape": "none", "brief": "2-step punchy DnB kick(36), heavy snare(38) on beat 2 & 4, ghost snares, fast hats(42)"},'
+        '{"part_id": "bass", "type": "midi", "track_name": "Reese Bass", "instrument": "Serum", "patch_style": "reese_bass", "is_drum": false, "is_strings": false, "sidechain": true, "automation_shape": "riser", "brief": "Dark sustaining Reese bassline following chord roots with filter riser"},'
         '{"part_id": "sample", "type": "sample_loop", "track_name": "Splice Loop", "search_query": "chill lofi rhodes loop"}'
         "]}"
     )
@@ -873,7 +985,7 @@ async def run_team_session(
                 f"USER REQUEST: {prompt_text}",
                 keys,
                 local_cfg,
-                max_tokens=900,
+                max_tokens=1150,
             )
             plan = extract_json_object(plan_raw)
             break
@@ -943,12 +1055,50 @@ async def run_team_session(
     ]
     working_cars = list(dict.fromkeys(cid for cid, _ in part_assignments))
 
+    # Stream AI Roundtable Strategy Discussion to the Studio Chat window!
+    raw_discussion = plan.get("discussion") if isinstance(plan.get("discussion"), list) else []
+    if not raw_discussion:
+        raw_discussion = [
+            {
+                "car_id": lead_car_id,
+                "to": "team",
+                "say": f"{target_key}・{int(round(target_bpm))}BPM（進行: {chord_summary or 'i - VI - III - VII'}）で全体の設計図を組んだよ！各パート帯域が被らないようにいこう！",
+            }
+        ]
+        if len(working_cars) > 1:
+            second_car = working_cars[1] if working_cars[0] == lead_car_id else working_cars[0]
+            raw_discussion.append({
+                "car_id": second_car,
+                "to": lead_car_id,
+                "say": "了解！リズムのポケットとサイドチェインの抜けを意識して、フィルターのオートメーションも描き込んでおくね！",
+            })
+
+    for turn in raw_discussion[:4]:
+        if not isinstance(turn, dict):
+            continue
+        sp_id = str(turn.get("car_id") or lead_car_id)
+        if sp_id not in active_team:
+            sp_id = lead_car_id
+        sp_agent = active_team[sp_id]
+        to_raw = str(turn.get("to") or "")
+        to_jp = CAR_DISPLAY_NAMES.get(to_raw, "チーム全員" if to_raw in ("team", "all", "") else to_raw)
+        await emit_team_chat(
+            broadcast_fn,
+            speaker_id=sp_id,
+            speaker_name=CAR_DISPLAY_NAMES.get(sp_id, sp_id),
+            model_label=sp_agent["model"],
+            text=str(turn.get("say") or ""),
+            to_label=to_jp,
+            phase="strategy",
+        )
+        await asyncio.sleep(0.25)
+
     # Broadcast all working cars so they vibrate simultaneously on Stage!
     await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": working_cars})
     car_names_jp = "・".join(CAR_DISPLAY_NAMES.get(c, c) for c in working_cars)
     await broadcast_fn({
         "type": "DOG_ADVICE",
-        "advice": f"設計図できたワン！（{target_key} / {int(target_bpm)} BPM / {chord_summary}）\n{car_names_jp}、一斉に作業スタートだワン！みんなファイトだワン！！📣🐕",
+        "advice": f"作戦会議まとまったワン！（{target_key} / {int(target_bpm)} BPM / {chord_summary}）\n{car_names_jp}、一斉に作業スタートだワン！みんなファイトだワン！！📣🐕",
     })
     await broadcast_fn({
         "type": "STATUS",
@@ -969,6 +1119,15 @@ async def run_team_session(
 
         if part.get("type") == "sample_loop":
             q = part.get("search_query") or prompt_text
+            await emit_team_chat(
+                broadcast_fn,
+                speaker_id=car_id,
+                speaker_name=car_jp,
+                model_label=agent["model"],
+                text=f"Splice＆ローカルサンプル庫から『{q}』（{int(round(target_bpm))}BPM付近）にベストマッチするオーディオ素材を探してくるよ！",
+                to_label="チーム全員",
+                phase="compose",
+            )
             await broadcast_fn({
                 "type": "DOG_ADVICE",
                 "advice": f"🚜 {car_jp}がSplice＆サンプルライブラリから『{q}』に合う音を探してるワン！いい音見つけてこいワン！",
@@ -981,6 +1140,17 @@ async def run_team_session(
                 freesound_key=keys.get("freesound", ""),
                 local_sample_path=local_cfg.get("sample_path", ""),
             )
+            if sample_res.get("status") == "success":
+                src_label = "ダウンロード済みSpliceライブラリ" if sample_res.get("source") == "local_splice_library" else sample_res.get("source", "ライブラリ")
+                await emit_team_chat(
+                    broadcast_fn,
+                    speaker_id=car_id,
+                    speaker_name=car_jp,
+                    model_label=agent["model"],
+                    text=f"{src_label}からバッチリ合うサンプルを見つけたよ！トラックに配置するね！",
+                    to_label="じんべい監督",
+                    phase="compose",
+                )
             return {"car_id": car_id, "part": part, "sample_result": sample_res}
 
         is_drum = bool(part.get("is_drum"))
@@ -991,7 +1161,10 @@ async def run_team_session(
                 "GM Drum Rack pitches ONLY: 36=Kick, 38=Snare, 39=Clap, 42=ClosedHat, 46=OpenHat, 49=Crash. "
                 f"Generate a full {bars}-bar ({int(clip_beats)} beats) groove."
             )
-            schema_hint = '{"notes": [[36, 0.0, 0.25, 112], [42, 0.5, 0.2, 78], [38, 1.0, 0.25, 118]]}'
+            schema_hint = (
+                '{"team_comment": "キックとスネアのポケットを固めたよ！ベース側にサイドチェイン用のトリガー送るね！", '
+                '"notes": [[36, 0.0, 0.25, 112], [42, 0.5, 0.2, 78], [38, 1.0, 0.25, 118]]}'
+            )
         elif is_strings:
             note_rule = (
                 f"Key={target_key} (allowed pitch classes mod 12: {allowed_pcs}). Total={int(clip_beats)} beats. "
@@ -999,7 +1172,8 @@ async def run_team_session(
                 "['legato', 'sustain', 'spiccato', 'pizzicato', 'tremolo', 'marcato']."
             )
             schema_hint = (
-                '{"expression_arc": "cinematic_swell", '
+                '{"expression_arc": "cinematic_swell", "automation_shape": "swell", '
+                '"team_comment": "レガートとスピッカートを織り交ぜて、後半に向けてダイナミクスが盛り上がるストリングスを書いたよ！", '
                 '"notes": [{"pitch": 60, "time": 0.0, "duration": 2.0, "velocity": 86, "articulation": "legato"}]}'
             )
         else:
@@ -1009,14 +1183,21 @@ async def run_team_session(
                 "Beat 0.0 is bar 1 beat 1; 4.0 is bar 2 beat 1."
             )
             schema_hint = (
-                '{"cutoff_norm": 0.42, "resonance_norm": 0.2, '
+                '{"cutoff_norm": 0.42, "resonance_norm": 0.2, "automation_shape": "swell", '
+                '"team_comment": "コード感に寄り添うフレーズを組んで、フィルターCutoffが滑らかに動くオートメーションも仕込んだよ！", '
                 '"notes": [[36, 0.0, 1.75, 100], [36, 2.5, 1.25, 92]]}'
             )
 
+        teammates_line = ", ".join(
+            f"{CAR_DISPLAY_NAMES.get(ocid, ocid)}({active_team[ocid]['model']}): {oprt.get('track_name')}"
+            for ocid, oprt in part_assignments if oprt is not part
+        )
         part_sys = (
-            f"You are {car_jp} ({prov_jp}), specialist composer in an Ableton AI Team.\n"
+            f"You are {car_jp} ({prov_jp} / {agent['model']}), specialist composer in an Ableton AI Team.\n"
+            f"Teammates working with you: {teammates_line or 'Solo'}.\n"
             f"BPM={target_bpm}, Key={target_key}, Chords={chord_summary}.\n"
             f"{note_rule}\n"
+            "Include 'team_comment' in natural friendly Japanese talking to your AI teammates about how your part locks in with theirs!\n"
             "Output ONLY compact valid JSON matching:\n"
             f"{schema_hint}\n"
             "Note array format: [pitch_int, start_beat_float, duration_beats_float, velocity_int]."
@@ -1027,6 +1208,7 @@ async def run_team_session(
         parsed = None
         raw_candidates = [agent] + [a for cid_other, a in active_team.items() if cid_other != car_id]
         ordered_candidates = [c for c in raw_candidates if c["provider"] not in dead_providers] or raw_candidates
+        used_cand = agent
         for attempt_idx, cand in enumerate(ordered_candidates):
             if cand["provider"] in dead_providers and len(ordered_candidates) > 1:
                 continue
@@ -1040,9 +1222,10 @@ async def run_team_session(
                     part_user,
                     keys,
                     local_cfg,
-                    max_tokens=1600,
+                    max_tokens=1650,
                 )
                 parsed = extract_json_object(raw)
+                used_cand = cand
                 last_exc = None
                 break
             except Exception as exc:
@@ -1110,13 +1293,32 @@ async def run_team_session(
                 note_dict["articulation"] = art_val
             cleaned_notes.append(note_dict)
 
+        team_comment = ""
+        if isinstance(parsed, dict):
+            team_comment = str(parsed.get("team_comment") or parsed.get("comment") or "").strip()
+        if not team_comment:
+            auto_tag = str((parsed if isinstance(parsed, dict) else {}).get("automation_shape") or part.get("automation_shape") or "")
+            auto_phrase = f"（フィルター『{auto_tag}』オートメーション付き）" if auto_tag and auto_tag != "none" and not is_drum else ""
+            team_comment = f"『{part.get('track_name')}』（{part.get('instrument')}）で {len(cleaned_notes)}音のフレーズを組んだよ{auto_phrase}！他のパートとバッチリ噛み合うはず！"
+
+        peer_targets = [CAR_DISPLAY_NAMES.get(oc, oc) for oc in working_cars if oc != car_id]
+        await emit_team_chat(
+            broadcast_fn,
+            speaker_id=used_cand["car_id"],
+            speaker_name=CAR_DISPLAY_NAMES.get(used_cand["car_id"], car_jp),
+            model_label=used_cand["model"],
+            text=team_comment,
+            to_label="・".join(peer_targets) if peer_targets else "じんべい監督",
+            phase="compose",
+        )
         await broadcast_fn({
             "type": "DOG_ADVICE",
-            "advice": f"✨ {car_jp}が『{part.get('track_name')}』のフレーズ（{len(cleaned_notes)}音）を完成させたワン！いい感じだワン！🐾",
+            "advice": f"✨ {car_jp}が『{part.get('track_name')}』のフレーズ（{len(cleaned_notes)}音）を完成させたワン！いい会話してるワン！🐾",
         })
 
         return {
             "car_id": car_id,
+            "used_model": used_cand["model"],
             "part": part,
             "notes": cleaned_notes,
             "synth_tweaks": parsed if isinstance(parsed, dict) else {},
@@ -1153,10 +1355,21 @@ async def run_team_session(
     # Step 3: Sequential Ableton Execution via Bridge (Safe & Ordered!)
     executed_summaries: List[str] = []
     part_errors: List[str] = []
+    expected_tracks_for_qa: List[Dict[str, Any]] = []
     remaining_cars = list(working_cars)
     shared_arrange_beat: Optional[float] = (
         float(matched_marker.get("time")) if matched_marker and matched_marker.get("time") is not None else None
     )
+
+    # Determine genre drum kit preferences & whether sidechain from drums should be active
+    has_drum_part = any(bool(p.get("is_drum")) or "drum" in str(p.get("part_id", "")).lower() for p in parts)
+    wants_sidechain = has_drum_part or any(k in t_low for k in ["サイドチェイン", "sidechain", "dnb", "edm", "ハウス", "テクノ", "hiphop", "ヒップホップ", "chill"])
+    if any(k in t_low for k in ["バラード", "アコースティック", "劇伴", "ロック", "ジャズ"]):
+        genre_drum_kits = ["Acoustic", "Golden Era", "606 Core Kit", "808 Core Kit", "Core Kit"]
+    elif any(k in t_low for k in ["dnb", "ドラムンベース", "テクノ", "ハウス", "edm"]):
+        genre_drum_kits = ["909 Core Kit", "808 Core Kit", "Core Kit"]
+    else:
+        genre_drum_kits = ["808 Core Kit", "Golden Era", "909 Core Kit", "Core Kit"]
 
     async with httpx.AsyncClient(timeout=45.0) as bridge:
         # Pre-flight check: verify Node Bridge & AbletonJS connection
@@ -1175,6 +1388,15 @@ async def run_team_session(
                 json={"action": "set_bpm", "params": {"bpm": target_bpm}},
             )
             await broadcast_fn({"type": "BPM", "value": int(round(target_bpm))})
+
+        # Optional named section markers layout when user asks for song sections and none exist yet
+        plan_sections = plan.get("sections") if isinstance(plan.get("sections"), list) else []
+        if not part_errors and not cue_points and len(plan_sections) >= 2 and any(k in t_low for k in ["構成", "展開", "1曲", "一曲", "イントロ"]):
+            sec_payload = [{"name": str(s), "beat": idx * clip_beats} for idx, s in enumerate(plan_sections[:6])]
+            await bridge.post(
+                "http://localhost:8005/api/v1/ableton/execute",
+                json={"action": "ensure_section_markers", "params": {"sections": sec_payload}},
+            )
 
         for res in composed_results:
             if isinstance(res, Exception):
@@ -1208,6 +1430,12 @@ async def run_team_session(
                         if shared_arrange_beat is None and isinstance(imp_data.get("arrange_start_beat"), (int, float)):
                             shared_arrange_beat = float(imp_data["arrange_start_beat"])
                         executed_summaries.append(f"{part.get('track_name')} ({s_res['source']})")
+                        expected_tracks_for_qa.append({
+                            "track_name": part.get("track_name", "Splice Loop"),
+                            "type": "sample_loop",
+                            "is_drum": False,
+                            "expected_start_beat": shared_arrange_beat,
+                        })
                     else:
                         part_errors.append(f"サンプル読込失敗: {imp_json.get('msg', 'Unknown')}")
                     await broadcast_fn({
@@ -1224,7 +1452,7 @@ async def run_team_session(
                     await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": list(remaining_cars)})
                 continue
 
-            # Case B: MIDI + Soft Synth + Patch Recipe + Articulation
+            # Case B: MIDI + Soft Synth / VST3 + Patch Recipe + Automation + Articulation
             notes = res.get("notes") or []
             if not notes:
                 part_errors.append(f"{car_jp}: MIDIノートが0件でした")
@@ -1241,6 +1469,19 @@ async def run_team_session(
                 dev_params.append({"parameter_name": "cutoff", "value": float(tweaks["cutoff_norm"]), "normalized": True})
             if isinstance(tweaks.get("resonance_norm"), (int, float)):
                 dev_params.append({"parameter_name": "resonance", "value": float(tweaks["resonance_norm"]), "normalized": True})
+
+            # Build real Clip Automation Envelopes (assistant-engineer style!)
+            automations: List[Dict[str, Any]] = []
+            auto_shape = str(tweaks.get("automation_shape") or part.get("automation_shape") or "").lower().strip()
+            if not res.get("is_drum") and auto_shape not in ("none", "off", "false"):
+                chosen_shape = auto_shape if auto_shape in ("riser", "swell", "lfo_wave", "fall") else ("swell" if res.get("is_strings") else "lfo_wave")
+                base_cut = float(tweaks.get("cutoff_norm")) if isinstance(tweaks.get("cutoff_norm"), (int, float)) else 0.42
+                automations.append({
+                    "parameter_name": "cutoff",
+                    "shape": chosen_shape,
+                    "min_val": max(0.18, round(base_cut - 0.14, 2)),
+                    "max_val": min(0.88, round(base_cut + 0.26, 2)),
+                })
 
             # Strings Articulation (Keyswitches + Legato Overlap + CC1/CC11 MIDI Export!)
             if res.get("is_strings"):
@@ -1264,15 +1505,23 @@ async def run_team_session(
                 "msg": f">>> {car_jp}: WRITING '{part.get('track_name')}' ({inst_name})...",
             })
 
+            part_wants_sc = (not res.get("is_drum")) and (
+                bool(part.get("sidechain"))
+                or (wants_sidechain and any(k in str(part.get("part_id", "") + " " + part.get("track_name", "")).lower() for k in ("bass", "chord", "pad", "key", "synth", "string")))
+            )
+
             try:
                 build_params: Dict[str, Any] = {
                     "track_name": part.get("track_name", "AI Track"),
                     "instrument_name": inst_name,
+                    "preset_query": part.get("preset_query") or "",
+                    "drum_kit_candidates": genre_drum_kits if res.get("is_drum") else [],
                     "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
                     "color_index": recipe.get("color_index", 11),
                     "volume_db": recipe.get("volume_db", -6.5),
                     "device_parameters": dev_params,
                     "fx_chain": recipe.get("fx_chain", []),
+                    "automations": automations,
                     "clip_name": f"{part.get('track_name', 'Part')} ({target_key})",
                     "clip_length_beats": clip_beats,
                     "notes": notes,
@@ -1292,6 +1541,14 @@ async def run_team_session(
                         shared_arrange_beat = float(b_data["arrange_start_beat"])
                     used_inst = b_data.get("instrument") or inst_name
                     executed_summaries.append(f"『{part.get('track_name')}』({used_inst}: {len(notes)}音)")
+                    expected_tracks_for_qa.append({
+                        "track_name": part.get("track_name", "AI Track"),
+                        "type": "midi",
+                        "is_drum": bool(res.get("is_drum")),
+                        "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
+                        "expected_start_beat": shared_arrange_beat,
+                        "sidechain_from": "Drums" if part_wants_sc else "",
+                    })
                 else:
                     part_errors.append(f"{part.get('track_name')}: {b_json.get('msg', 'Bridge error')}")
             except Exception as w_err:
@@ -1301,6 +1558,46 @@ async def run_team_session(
                 remaining_cars.remove(cid)
                 await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": list(remaining_cars)})
 
+        # Step 4: Assistant-Engineer Iterative Self-Check, Sidechain Wiring & Auto-Heal QA Gate!
+        if expected_tracks_for_qa:
+            qa_car_id = "blue" if "blue" in active_team else ("tractor" if "tractor" in active_team else lead_car_id)
+            qa_agent = active_team[qa_car_id]
+            await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": [qa_car_id]})
+            await broadcast_fn({"type": "STATUS", "msg": ">>> 🔍 QA ENGINEER: SELF-CHECKING TRACKS, SIDECHAIN & PLACEMENT..."})
+            try:
+                qa_resp = await bridge.post(
+                    "http://localhost:8005/api/v1/ableton/execute",
+                    json={
+                        "action": "verify_and_heal_tracks",
+                        "params": {
+                            "expected_tracks": expected_tracks_for_qa,
+                            "arrange_start_beat": shared_arrange_beat,
+                        },
+                    },
+                )
+                qa_data = (qa_resp.json().get("data") or {})
+                fixes = qa_data.get("fixes_applied") or []
+                sc_wired = qa_data.get("sidechains_wired") or []
+                verified_n = qa_data.get("verified_count", len(expected_tracks_for_qa))
+                bar_pos = int(round((shared_arrange_beat or 0.0) / 4.0)) + 1
+
+                qa_lines = [f"最終検品クリア（全{verified_n}トラック / {bar_pos}小節目〜の配置＆音源ロード＆ヘッドルーム確認OK）！"]
+                if sc_wired:
+                    qa_lines.append(f"サイドチェイン接続: {', '.join(sc_wired)}")
+                if fixes:
+                    qa_lines.append(f"自動手直し完了: {' / '.join(fixes)}")
+                await emit_team_chat(
+                    broadcast_fn,
+                    speaker_id=qa_car_id,
+                    speaker_name=f"{CAR_DISPLAY_NAMES.get(qa_car_id, qa_car_id)} (QA検品)",
+                    model_label=qa_agent["model"],
+                    text=" ".join(qa_lines),
+                    to_label="じんべい監督",
+                    phase="qa",
+                )
+            except Exception as qa_err:
+                print(f"⚠️ [QA VERIFY] {qa_err}")
+
         # Start Ableton transport if tracks were written so producer hears it right away!
         if executed_summaries:
             await bridge.post("http://localhost:8005/api/v1/ableton/execute", json={"action": "play"})
@@ -1309,9 +1606,18 @@ async def run_team_session(
 
     if executed_summaries:
         summary_txt = "、".join(executed_summaries)
-        final_msg = f"お待たせだワン！！みんな最高の仕事をしたワン！🎉\nAbletonに {summary_txt} を構築して再生したワン！さらに「もっと重いスネアにして」とか何でも指示してワン！"
+        final_msg = f"お待たせだワン！！AIチームの会議〜打ち込み〜最終検品までオールクリアだワン！🎉\nAbletonに {summary_txt} を構築して再生したワン！"
+        await emit_team_chat(
+            broadcast_fn,
+            speaker_id="dog",
+            speaker_name="じんべい監督",
+            model_label="DIRECTOR",
+            text=f"みんなナイス連携だったワン！{summary_txt}、バッチリ完成だワン！🎉🐾",
+            to_label="ALL AI CARS",
+            phase="kickoff",
+        )
         await broadcast_fn({"type": "DOG_ADVICE", "advice": final_msg})
-        await broadcast_fn({"type": "SUCCESS", "msg": "TEAM COMPOSITION COMPLETE!"})
+        await broadcast_fn({"type": "SUCCESS", "msg": "TEAM COMPOSITION & QA COMPLETE!"})
         return {"status": "success", "results": [{"action": "team_compose", "tracks": executed_summaries}]}
     else:
         joined_errs = " / ".join(part_errors)

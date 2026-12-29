@@ -32,8 +32,11 @@ def _candidate_local_sample_roots(custom_path: str = "") -> List[Path]:
     roots: List[Path] = []
     if custom_path:
         p = Path(custom_path).expanduser()
-        if p.exists():
-            roots.append(p)
+        try:
+            if p.exists():
+                roots.append(p)
+        except OSError:
+            pass
     home = Path.home()
     defaults = [
         home / "Splice" / "sounds",
@@ -42,8 +45,11 @@ def _candidate_local_sample_roots(custom_path: str = "") -> List[Path]:
         home / "Music" / "Ableton" / "User Library" / "Samples",
     ]
     for d in defaults:
-        if d.exists() and d not in roots:
-            roots.append(d)
+        try:
+            if d.exists() and d not in roots:
+                roots.append(d)
+        except OSError:
+            continue
     return roots
 
 

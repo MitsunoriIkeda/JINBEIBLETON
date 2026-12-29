@@ -19,6 +19,8 @@ import { UpdateNotifier } from './components/UpdateNotifier';
 import { Console } from './components/Console';
 import { DropZoneOverlay } from './components/DropZoneOverlay';
 import { Stage } from './components/Stage';
+import { TeamChatPanel } from './components/TeamChatPanel';
+import type { TeamChatMessage } from './components/TeamChatPanel';
 
 import './App.css';
 
@@ -40,6 +42,7 @@ const App: React.FC = () => {
     const [latestSample, setLatestSample] = useState<{file: string, prompt: string, key: string, bpm: number} | null>(null);
     const [activeModule, setActiveModuleState] = useState<string | null>(null);
     const [teamActiveCars, setTeamActiveCars] = useState<string[]>([]);
+    const [teamChatMessages, setTeamChatMessages] = useState<TeamChatMessage[]>([]);
     const [voiceText, setVoiceText] = useState<string | null>(null);
     const [isConfigOpen, setConfigOpen] = useState(false);
     const [focusedConfigCar, setFocusedConfigCar] = useState<'red' | 'yellow' | 'blue' | 'tractor' | null>(null);
@@ -140,6 +143,7 @@ const App: React.FC = () => {
         setProgress, setIsSuccess, setVoiceText,
         setActiveVoiceMode, setActiveModuleState,
         teamActiveCars, setTeamActiveCars,
+        setTeamChatMessages,
         setIsListening, isListening,
         setLatestSample, setLatestMidi,
         handleDismissSample, handleDismissMidi,
@@ -208,6 +212,13 @@ const App: React.FC = () => {
                     <div className="status-item"><div className="label-small retro-text">BPM</div><div className="value-pnm retro-text">{currentBpm}</div></div>
                     <div className="status-item"><div className="label-small retro-text">KEY</div><div className="value-pnm retro-text">{currentKey}</div></div>
                 </div>
+
+                {/* --- LIVE AI-TO-AI STUDIO CONVERSATION FEED --- */}
+                <TeamChatPanel
+                    messages={teamChatMessages}
+                    teamActiveCars={teamActiveCars}
+                    onClear={() => setTeamChatMessages([])}
+                />
 
                 {/* --- STATUS CONSOLE --- */}
                 <Console 

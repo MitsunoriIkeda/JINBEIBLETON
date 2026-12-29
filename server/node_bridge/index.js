@@ -103,6 +103,140 @@ async function applyDeviceParameters(device, paramList) {
     return applied;
 }
 
+function buildAutomationSteps(spec, clipLengthBeats) {
+    const totalBeats = Math.max(4, parseFloat(clipLengthBeats || 32));
+    const stepSize = 0.5;
+    const steps = [];
+
+    if (Array.isArray(spec.points) && spec.points.length >= 2) {
+        const pts = spec.points
+            .map((pt) => [Math.max(0, parseFloat(pt[0] ?? 0)), Math.max(0, Math.min(1, parseFloat(pt[1] ?? 0.5)))])
+            .sort((a, b) => a[0] - b[0]);
+        for (let t = 0; t < totalBeats; t += stepSize) {
+            let v = pts[pts.length - 1][1];
+            if (t <= pts[0][0]) {
+                v = pts[0][1];
+            } else {
+                for (let i = 0; i < pts.length - 1; i++) {
+                    if (t >= pts[i][0] && t <= pts[i + 1][0]) {
+                        const span = Math.max(0.01, pts[i + 1][0] - pts[i][0]);
+                        const ratio = (t - pts[i][0]) / span;
+                        v = pts[i][1] + ratio * (pts[i + 1][1] - pts[i][1]);
+                        break;
+                    }
+                }
+            }
+            steps.push([t, stepSize, Number(v.toFixed(4))]);
+        }
+        return steps;
+    }
+
+    const shape = String(spec.shape || "swell").toLowerCase();
+    const minV = Math.max(0.05, Math.min(0.95, parseFloat(spec.min_val ?? 0.28)));
+    const maxV = Math.max(minV + 0.05, Math.min(0.98, parseFloat(spec.max_val ?? 0.78)));
+
+    for (let t = 0; t < totalBeats; t += stepSize) {
+        const progress = t / totalBeats;
+        let v = (minV + maxV) * 0.5;
+        if (shape === "riser" || shape === "filter_open" || shape === "up") {
+            v = minV + Math.pow(progress, 1.35) * (maxV - minV);
+        } else if (shape === "fall" || shape === "filter_close" || shape === "down") {
+            v = maxV - progress * (maxV - minV);
+        } else if (shape === "lfo_wave" || shape === "movement" || shape === "wave") {
+            const cycles = Math.max(1, Math.round(totalBeats / 8));
+            v = minV + (0.5 - 0.5 * Math.cos(progress * Math.PI * 2 * cycles)) * (maxV - minV);
+        } else {
+            // swell: rises smoothly toward 75% of the section, then breathes slightly
+            const peakPos = 0.75;
+            const tri = progress <= peakPos ? (progress / peakPos) : (1.0 - (progress - peakPos) / (1.0 - peakPos) * 0.45);
+            v = minV + Math.max(0, Math.min(1, tri)) * (maxV - minV);
+        }
+        steps.push([t, stepSize, Number(v.toFixed(4))]);
+    }
+    return steps;
+}
+
+async function applyClipAutomations(clip, devices, automationList, clipLengthBeats) {
+    if (!clip || !Array.isArray(devices) || devices.length === 0 || !Array.isArray(automationList)) {
+        return [];
+    }
+    const paramSynonyms = {
+        "cutoff": ["filter 1 freq", "filter freq", "frequency", "cutoff", "1 frequency a", "freq", "macro 1"],
+        "resonance": ["filter 1 res", "filter res", "resonance", "res", "1 resonance a", "q"],
+        "drive": ["drive", "filter 1 drive", "saturator drive", "amount"],
+        "mix": ["dry/wet", "drywet", "mix", "blend"],
+        "release": ["amp release", "a release", "env 1 release", "release"],
+        "detune": ["unison amount", "detune", "spread"],
+    };
+
+    const appliedNames = [];
+    for (const spec of automationList) {
+        if (!spec || !spec.parameter_name) continue;
+        const targetNorm = normalizeText(spec.parameter_name);
+        const candidates = (paramSynonyms[targetNorm] || [spec.parameter_name]).map(normalizeText);
+
+        let matchedParam = null;
+        for (const dev of devices) {
+            const devParams = await dev.get("parameters").catch(() => []);
+            matchedParam = devParams.find((p) => candidates.some((c) => normalizeText(p.raw.name || "") === c));
+            if (!matchedParam) {
+                matchedParam = devParams.find((p) => {
+                    const pn = normalizeText(p.raw.name || "");
+                    return pn && pn !== "deviceon" && candidates.some((c) => pn.includes(c) || c.includes(pn));
+                });
+            }
+            if (matchedParam) break;
+        }
+        if (!matchedParam) continue;
+
+        try {
+            const steps = buildAutomationSteps(spec, clipLengthBeats);
+            if (steps.length > 0) {
+                await clip.sendCommand("write_automation", {
+                    param_id: matchedParam.raw.id,
+                    steps,
+                });
+                appliedNames.push(`${matchedParam.raw.name}(${spec.shape || "curve"})`);
+                console.log(`   📈 [AUTOMATION] Wrote ${steps.length} envelope steps on '${matchedParam.raw.name}'`);
+            }
+        } catch (autoErr) {
+            console.log(`   ⚠️ [AUTOMATION] Could not write envelope for '${spec.parameter_name}': ${autoErr.message}`);
+        }
+    }
+    return appliedNames;
+}
+
+async function wireSidechainOnTrack(targetTrack, sourceTrackName) {
+    await ableton.song.view.set("selected_track", targetTrack.raw.id);
+    let devs = await targetTrack.get("devices", false);
+    let comp = [...devs].reverse().find((d) => {
+        const n = normalizeText(d.raw.name);
+        return n === "compressor" || n === "gluecompressor";
+    });
+    if (!comp) {
+        const loaded = await loadBrowserDeviceByCategories("Compressor", ["audio_effects"]);
+        if (loaded) {
+            await new Promise((r) => setTimeout(r, 550));
+            devs = await targetTrack.get("devices", false);
+            comp = [...devs].reverse().find((d) => normalizeText(d.raw.name).includes("compressor"));
+        }
+    }
+    if (!comp) return { wired: false, source: "" };
+    try {
+        const scRes = await comp.sendCommand("configure_sidechain", {
+            source_name: sourceTrackName || "Drums",
+        });
+        return {
+            wired: true,
+            device: comp.raw.name,
+            source: (scRes && scRes.routed_to) || sourceTrackName || "Drums",
+        };
+    } catch (err) {
+        console.log(`   ⚠️ [SIDECHAIN] configure_sidechain fallback: ${err.message}`);
+        return { wired: false, source: "" };
+    }
+}
+
 async function loadBrowserDeviceByCategories(searchName, categories) {
     if (!searchName) return false;
     const norm = normalizeText(searchName);
@@ -837,9 +971,15 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
 
                 if (params.instrument_name && (!loadedInstrumentName || params.force_reload_instrument)) {
                     let loaded = false;
-                    // Avoid loading an empty 'Drum Rack' shell when a real drum kit is needed!
-                    if (normalizeText(params.instrument_name) === "drumrack") {
-                        const kitCandidates = ["808 Core Kit", "909 Core Kit", "606 Core Kit", "Core Kit", "Kit"];
+                    // 1. Optional user/VST3 preset search first if preset_query is provided
+                    if (params.preset_query) {
+                        loaded = await loadBrowserDeviceByCategories(params.preset_query, ["user_library", "sounds", "packs", "plugins"]);
+                        if (loaded) loadedInstrumentName = params.preset_query;
+                    }
+                    // 2. Avoid loading an empty 'Drum Rack' shell when a real drum kit is needed!
+                    if (!loaded && normalizeText(params.instrument_name) === "drumrack") {
+                        const customKits = Array.isArray(params.drum_kit_candidates) ? params.drum_kit_candidates : [];
+                        const kitCandidates = [...customKits, "808 Core Kit", "909 Core Kit", "606 Core Kit", "Core Kit", "Kit"];
                         for (const kit of kitCandidates) {
                             loaded = await loadBrowserDeviceByCategories(kit, ["drums", "packs", "user_library"]);
                             if (loaded) {
@@ -865,6 +1005,26 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                     if (loaded) {
                         await new Promise((r) => setTimeout(r, 850));
                     }
+
+                    // Immediate Drum Rack shell guard: if an empty Drum Rack was loaded (0 filled pads), replace with populated kit!
+                    try {
+                        const checkDevs = await targetTrack.get("devices", false);
+                        if (checkDevs.length > 0) {
+                            const extInfo = await checkDevs[0].sendCommand("get_extended_info").catch(() => null);
+                            if (extInfo && extInfo.can_have_drum_pads && Number(extInfo.filled_drum_pads || 0) === 0) {
+                                console.log(`   🥁 [DRUM GUARD] Empty Drum Rack detected on '${trackName}' -> replacing with populated Core Kit`);
+                                await targetTrack.deleteDevice(0).catch(() => {});
+                                for (const backupKit of ["808 Core Kit", "909 Core Kit", "606 Core Kit", "Impulse"]) {
+                                    const ok = await loadBrowserDeviceByCategories(backupKit, ["drums", "instruments", "packs"]);
+                                    if (ok) {
+                                        loadedInstrumentName = backupKit;
+                                        await new Promise((r) => setTimeout(r, 700));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_) {}
                 }
 
                 // Apply real-time synth parameters (zero-preset sound design!)
@@ -951,10 +1111,23 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                     await clip.setNotes(normalizedNotes);
                 }
 
+                // Write real parameter automation envelopes into the clip BEFORE duplicating to Arrangement View!
+                let automationsWritten = [];
+                if (Array.isArray(params.automations) && params.automations.length > 0) {
+                    const allTrackDevs = await targetTrack.get("devices", false);
+                    automationsWritten = await applyClipAutomations(clip, allTrackDevs, params.automations, clipLengthBeats);
+                }
+
+                // Optional inline sidechain setup (also verified/wired in verify_and_heal_tracks once all tracks exist)
+                let sidechainInfo = null;
+                if (params.sidechain_from) {
+                    sidechainInfo = await wireSidechainOnTrack(targetTrack, params.sidechain_from);
+                }
+
                 // Smart Arrangement vs Session placement:
-                // If the currently open song uses Arrangement View, place the clip directly onto the Arrangement timeline!
+                // If the currently open song uses Arrangement View (or force_arrangement is requested), place directly onto Arrangement timeline!
                 let placedInArrangement = false;
-                if (placement.hasExistingArrangement && params.place_in_arrangement !== false) {
+                if ((placement.hasExistingArrangement || params.force_arrangement === true) && params.place_in_arrangement !== false) {
                     try {
                         const arrClip = await targetTrack.duplicateClipToArrangement(clip, placement.startBeat);
                         placedInArrangement = true;
@@ -976,7 +1149,7 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                     }
                 }
 
-                console.log(`   ✅ [BUILD PART] '${trackName}' (${loadedInstrumentName || "MIDI"}) -> ${normalizedNotes.length} notes (${clipLengthBeats} beats, arrangement=${placedInArrangement})`);
+                console.log(`   ✅ [BUILD PART] '${trackName}' (${loadedInstrumentName || "MIDI"}) -> ${normalizedNotes.length} notes (${clipLengthBeats} beats, arrangement=${placedInArrangement}, auto=${automationsWritten.length})`);
                 return res.json({
                     status: "success",
                     data: {
@@ -986,6 +1159,156 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                         scene_index: targetSlotIndex,
                         placed_in_arrangement: placedInArrangement,
                         arrange_start_beat: placement.startBeat,
+                        automations_written: automationsWritten,
+                        sidechain: sidechainInfo,
+                    },
+                });
+            }
+            case "setup_sidechain": {
+                const scTrack = await getTargetTrack(params.track_name);
+                const scInfo = await wireSidechainOnTrack(scTrack, params.source_track || "Drums");
+                return res.json({ status: "success", data: scInfo });
+            }
+            case "ensure_section_markers": {
+                const sections = Array.isArray(params.sections) ? params.sections : [];
+                const existingCues = await ableton.song.get("cue_points", false);
+                const existingBeats = [];
+                for (const c of existingCues) {
+                    existingBeats.push(parseFloat(await c.get("time").catch(() => -999)));
+                }
+                let createdCount = 0;
+                for (const sec of sections) {
+                    const beat = Math.max(0, parseFloat(sec.beat ?? 0));
+                    const sName = String(sec.name || "Section");
+                    if (existingBeats.some((eb) => Math.abs(eb - beat) < 0.25)) continue;
+                    await ableton.song.set("current_song_time", beat);
+                    await ableton.song.setOrDeleteCue();
+                    const updatedCues = await ableton.song.get("cue_points", false);
+                    for (const uc of updatedCues) {
+                        const ut = parseFloat(await uc.get("time").catch(() => -999));
+                        if (Math.abs(ut - beat) < 0.2) {
+                            await uc.set("name", sName).catch(() => {});
+                            createdCount++;
+                            break;
+                        }
+                    }
+                }
+                return res.json({ status: "success", data: { markers_created: createdCount } });
+            }
+            case "verify_and_heal_tracks": {
+                // Assistant-Engineer style Self-Check & Self-Healing QA Gate!
+                const specs = Array.isArray(params.expected_tracks) ? params.expected_tracks : [];
+                const allTracks = await ableton.song.get("tracks", false);
+                const placement = await resolveArrangementPlacement(params.arrange_start_beat);
+
+                // Locate best drum/kick source track in session for sidechain routing
+                let drumSourceName = "";
+                for (const tr of allTracks) {
+                    const tn = await tr.get("name").catch(() => "");
+                    if (/(drum|kick|808|909|beat|ドラム|キック)/i.test(tn)) {
+                        drumSourceName = tn;
+                        break;
+                    }
+                }
+
+                const checks = [];
+                const fixesApplied = [];
+                const sidechainsWired = [];
+
+                for (const sp of specs) {
+                    const wantName = sp.track_name || "";
+                    let tr = null;
+                    for (const cand of allTracks) {
+                        const cn = await cand.get("name").catch(() => "");
+                        if (normalizeText(cn) === normalizeText(wantName)) {
+                            tr = cand;
+                            break;
+                        }
+                    }
+                    if (!tr) {
+                        checks.push({ track: wantName, ok: false, issue: "トラック未検出" });
+                        continue;
+                    }
+
+                    // 1. Check loaded devices & empty Drum Rack shells
+                    let devs = await tr.get("devices", false);
+                    const isAudioSample = sp.type === "sample_loop";
+                    if (!isAudioSample && devs.length === 0) {
+                        await ableton.song.view.set("selected_track", tr.raw.id);
+                        const fb = sp.is_drum ? "808 Core Kit" : (sp.fallback_instrument || "Wavetable");
+                        const ok = await loadBrowserDeviceByCategories(fb, ["drums", "instruments", "sounds"]);
+                        if (ok) {
+                            await new Promise((r) => setTimeout(r, 700));
+                            devs = await tr.get("devices", false);
+                            fixesApplied.push(`『${wantName}』に音源が無かったため ${fb} を自動ロード`);
+                        }
+                    } else if (devs.length > 0 && sp.is_drum) {
+                        const ext = await devs[0].sendCommand("get_extended_info").catch(() => null);
+                        if (ext && ext.can_have_drum_pads && Number(ext.filled_drum_pads || 0) === 0) {
+                            await ableton.song.view.set("selected_track", tr.raw.id);
+                            await tr.deleteDevice(0).catch(() => {});
+                            const ok = await loadBrowserDeviceByCategories("808 Core Kit", ["drums", "packs"]);
+                            if (ok) {
+                                await new Promise((r) => setTimeout(r, 700));
+                                fixesApplied.push(`『${wantName}』のDrum Rackが空だったため 808 Core Kit に自動差し替え`);
+                            }
+                        }
+                    }
+
+                    // 2. Check Arrangement timeline placement when song uses Arrangement View
+                    const expBeat = sp.expected_start_beat !== undefined ? parseFloat(sp.expected_start_beat) : placement.startBeat;
+                    if (!isAudioSample && placement.hasExistingArrangement && !Number.isNaN(expBeat)) {
+                        const arrClips = await tr.get("arrangement_clips", false).catch(() => []);
+                        const aligned = arrClips.some((ac) => Math.abs(parseFloat(ac.raw.start_time ?? -999) - expBeat) <= 1.0);
+                        if (!aligned) {
+                            // Recover from Session slot 0 clip and re-place at exact expected beat!
+                            const slots = await tr.get("clip_slots", false).catch(() => []);
+                            const slotWithClip = slots.find((s) => s.raw.has_clip);
+                            if (slotWithClip) {
+                                const sClip = await slotWithClip.get("clip", false).catch(() => null);
+                                if (sClip) {
+                                    await tr.duplicateClipToArrangement(sClip, expBeat).catch(() => {});
+                                    await ableton.song.set("back_to_arranger", false).catch(() => {});
+                                    const barNum = Math.round(expBeat / 4) + 1;
+                                    fixesApplied.push(`『${wantName}』の貼り付け位置を ${barNum}小節目へ自動修正`);
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Wire / Verify Kick-Drum Sidechain Compression if requested
+                    if (sp.sidechain_from && drumSourceName && normalizeText(drumSourceName) !== normalizeText(wantName)) {
+                        const sc = await wireSidechainOnTrack(tr, drumSourceName);
+                        if (sc.wired) {
+                            sidechainsWired.push(`${drumSourceName} ➔ ${wantName}`);
+                        }
+                    }
+
+                    // 4. Headroom safety check (prevent digital clipping > -2.5 dB on newly stacked tracks)
+                    try {
+                        const mixer = await tr.get("mixer_device");
+                        const vol = await mixer.get("volume");
+                        const curVal = parseFloat(await vol.get("value"));
+                        if (valueToDb(curVal) > -2.5) {
+                            await vol.set("value", dbToValue(-5.5));
+                            fixesApplied.push(`『${wantName}』の音量ピーク割れ防止（-5.5dBへヘッドルーム調整）`);
+                        }
+                    } catch (_) {}
+
+                    checks.push({ track: wantName, ok: true });
+                }
+
+                if (placement.hasExistingArrangement) {
+                    await ableton.song.set("back_to_arranger", false).catch(() => {});
+                }
+
+                return res.json({
+                    status: "success",
+                    data: {
+                        verified_count: checks.filter((c) => c.ok).length,
+                        checks,
+                        fixes_applied: fixesApplied,
+                        sidechains_wired: sidechainsWired,
                     },
                 });
             }

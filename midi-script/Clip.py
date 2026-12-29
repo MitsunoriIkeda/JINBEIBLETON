@@ -106,4 +106,43 @@ class Clip(Interface):
 
     def replace_selected_notes(self, ns, notes):
         return ns.replace_selected_notes(tuple(notes))
+
+    def write_automation(self, ns, param_id, steps):
+        """
+        Writes a list of [beat_time, duration_beats, normalized_0_to_1] steps into
+        the clip's AutomationEnvelope for the specified DeviceParameter.
+        """
+        param = Interface.get_obj(param_id)
+        if param is None:
+            raise ValueError("DeviceParameter not found for automation")
+
+        if hasattr(ns, "clear_envelope"):
+            try:
+                ns.clear_envelope(param)
+            except Exception:
+                pass
+
+        env = ns.automation_envelope(param)
+        if env is None and hasattr(ns, "create_automation_envelope"):
+            created = ns.create_automation_envelope(param)
+            env = created if created is not None else ns.automation_envelope(param)
+
+        if env is None:
+            raise RuntimeError("Could not create automation envelope for parameter: " + str(param.name))
+
+        p_min = float(param.min)
+        p_max = float(param.max)
+        written = 0
+        for item in (steps or []):
+            t_beat = max(0.0, float(item[0]))
+            dur_beat = max(0.05, float(item[1]))
+            norm_v = max(0.0, min(1.0, float(item[2])))
+            actual_v = p_min + norm_v * (p_max - p_min)
+            if getattr(param, "is_quantized", False):
+                actual_v = round(actual_v)
+            env.insert_step(t_beat, dur_beat, actual_v)
+            written += 1
+
+        return {"parameter": param.name, "steps_written": written}
+
         

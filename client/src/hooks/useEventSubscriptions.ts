@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { useAppState } from './useAppState';
 import { eventBus, EVENTS } from '../utils/EventBus';
 import { initSyncModule } from '../modules/SyncModule';
+import type { TeamChatMessage } from '../components/TeamChatPanel';
 
 interface EventSubscriptionsProps {
     isGenerating: boolean;
@@ -13,6 +14,7 @@ interface EventSubscriptionsProps {
     setActiveModuleState: (val: string | null) => void;
     teamActiveCars: string[];
     setTeamActiveCars: (cars: string[]) => void;
+    setTeamChatMessages: (updater: TeamChatMessage[] | ((prev: TeamChatMessage[]) => TeamChatMessage[])) => void;
     setIsListening: (val: boolean) => void;
     isListening: boolean;
     setLatestSample: (val: any) => void;
@@ -81,6 +83,36 @@ export const useEventSubscriptions = (props: EventSubscriptionsProps) => {
                     } else {
                         p.setActiveModuleState(null);
                     }
+                }
+
+                if (data.type === 'TEAM_CHAT_SESSION_START') {
+                    p.setTeamChatMessages((prev) => [
+                        ...prev.slice(-24),
+                        {
+                            id: `session_${Date.now()}`,
+                            speakerId: 'dog',
+                            speakerName: 'SESSION',
+                            model: '',
+                            text: '',
+                            promptHeader: String(data.prompt || ''),
+                        },
+                    ]);
+                }
+
+                if (data.type === 'TEAM_CHAT') {
+                    p.setTeamChatMessages((prev) => [
+                        ...prev.slice(-30),
+                        {
+                            id: String(data.id || `msg_${Date.now()}_${Math.random()}`),
+                            speakerId: String(data.speakerId || 'dog'),
+                            speakerName: String(data.speakerName || 'AI'),
+                            icon: data.icon ? String(data.icon) : undefined,
+                            model: String(data.model || ''),
+                            to: data.to ? String(data.to) : undefined,
+                            text: String(data.text || ''),
+                            phase: data.phase ? String(data.phase) : undefined,
+                        },
+                    ]);
                 }
 
                 if (data.type === 'AUTO_STOP_TRIGGER') {
