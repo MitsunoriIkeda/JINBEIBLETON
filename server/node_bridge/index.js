@@ -965,102 +965,104 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
 
                 await ableton.song.view.set("selected_track", targetTrack.raw.id);
 
-                // Load Instrument / Soft Synth / Preset if requested (always bypass ableton-js device cache!)
+                // Load Instrument / Soft Synth / Preset if requested (skip on 2nd+ sections of same track for instant multi-section writing!)
                 const existingDevs = await targetTrack.get("devices", false);
                 let loadedInstrumentName = existingDevs.length > 0 ? existingDevs[0].raw.name : null;
 
-                if (params.instrument_name && (!loadedInstrumentName || params.force_reload_instrument)) {
-                    let loaded = false;
-                    // 1. Optional user/VST3 preset search first if preset_query is provided
-                    if (params.preset_query) {
-                        loaded = await loadBrowserDeviceByCategories(params.preset_query, ["user_library", "sounds", "packs", "plugins"]);
-                        if (loaded) loadedInstrumentName = params.preset_query;
-                    }
-                    // 2. Avoid loading an empty 'Drum Rack' shell when a real drum kit is needed!
-                    if (!loaded && normalizeText(params.instrument_name) === "drumrack") {
-                        const customKits = Array.isArray(params.drum_kit_candidates) ? params.drum_kit_candidates : [];
-                        const kitCandidates = [...customKits, "808 Core Kit", "909 Core Kit", "606 Core Kit", "Core Kit", "Kit"];
-                        for (const kit of kitCandidates) {
-                            loaded = await loadBrowserDeviceByCategories(kit, ["drums", "packs", "user_library"]);
-                            if (loaded) {
-                                loadedInstrumentName = kit;
-                                break;
-                            }
+                if (!params.skip_device_setup) {
+                    if (params.instrument_name && (!loadedInstrumentName || params.force_reload_instrument)) {
+                        let loaded = false;
+                        // 1. Optional user/VST3 preset search first if preset_query is provided
+                        if (params.preset_query) {
+                            loaded = await loadBrowserDeviceByCategories(params.preset_query, ["user_library", "sounds", "packs", "plugins"]);
+                            if (loaded) loadedInstrumentName = params.preset_query;
                         }
-                    }
-                    if (!loaded) {
-                        // Search primary instrument/plugin categories FIRST before slower preset/user libraries
-                        loaded = await loadBrowserDeviceByCategories(params.instrument_name, ["instruments", "plugins", "drums"]);
-                    }
-                    if (!loaded) {
-                        loaded = await loadBrowserDeviceByCategories(params.instrument_name, ["sounds", "packs", "user_library", "collections"]);
-                    }
-                    if (!loaded && params.fallback_instrument) {
-                        console.log(`   🔄 [BUILD PART] '${params.instrument_name}' not found, falling back to '${params.fallback_instrument}'`);
-                        loaded = await loadBrowserDeviceByCategories(params.fallback_instrument, ["instruments", "drums", "sounds"]);
-                        if (loaded) loadedInstrumentName = params.fallback_instrument;
-                    } else if (loaded && !loadedInstrumentName) {
-                        loadedInstrumentName = params.instrument_name;
-                    }
-                    if (loaded) {
-                        await new Promise((r) => setTimeout(r, 850));
-                    }
-
-                    // Immediate Drum Rack shell guard: if an empty Drum Rack was loaded (0 filled pads), replace with populated kit!
-                    try {
-                        const checkDevs = await targetTrack.get("devices", false);
-                        if (checkDevs.length > 0) {
-                            const extInfo = await checkDevs[0].sendCommand("get_extended_info").catch(() => null);
-                            if (extInfo && extInfo.can_have_drum_pads && Number(extInfo.filled_drum_pads || 0) === 0) {
-                                console.log(`   🥁 [DRUM GUARD] Empty Drum Rack detected on '${trackName}' -> replacing with populated Core Kit`);
-                                await targetTrack.deleteDevice(0).catch(() => {});
-                                for (const backupKit of ["808 Core Kit", "909 Core Kit", "606 Core Kit", "Impulse"]) {
-                                    const ok = await loadBrowserDeviceByCategories(backupKit, ["drums", "instruments", "packs"]);
-                                    if (ok) {
-                                        loadedInstrumentName = backupKit;
-                                        await new Promise((r) => setTimeout(r, 700));
-                                        break;
-                                    }
+                        // 2. Avoid loading an empty 'Drum Rack' shell when a real drum kit is needed!
+                        if (!loaded && normalizeText(params.instrument_name) === "drumrack") {
+                            const customKits = Array.isArray(params.drum_kit_candidates) ? params.drum_kit_candidates : [];
+                            const kitCandidates = [...customKits, "808 Core Kit", "909 Core Kit", "606 Core Kit", "Core Kit", "Kit"];
+                            for (const kit of kitCandidates) {
+                                loaded = await loadBrowserDeviceByCategories(kit, ["drums", "packs", "user_library"]);
+                                if (loaded) {
+                                    loadedInstrumentName = kit;
+                                    break;
                                 }
                             }
                         }
-                    } catch (_) {}
-                }
-
-                // Apply real-time synth parameters (zero-preset sound design!)
-                if (Array.isArray(params.device_parameters) && params.device_parameters.length > 0) {
-                    const updatedDevs = await targetTrack.get("devices", false);
-                    const primarySynth = updatedDevs[0];
-                    if (primarySynth) {
-                        await applyDeviceParameters(primarySynth, params.device_parameters);
-                    }
-                }
-
-                // Load & configure optional Audio FX Chain (Saturator, EQ Eight, Chorus-Ensemble, Reverb, Drum Buss, etc.)
-                if (Array.isArray(params.fx_chain)) {
-                    for (const fx of params.fx_chain) {
-                        if (!fx || !fx.name) continue;
-                        const currentDevs = await targetTrack.get("devices", false);
-                        const alreadyHas = currentDevs.some((d) => normalizeText(d.raw.name).includes(normalizeText(fx.name)));
-                        if (!alreadyHas) {
-                            const fxLoaded = await loadBrowserDeviceByCategories(fx.name, ["audio_effects", "plugins", "user_library"]);
-                            if (fxLoaded) await new Promise((r) => setTimeout(r, 550));
+                        if (!loaded) {
+                            // Search primary instrument/plugin categories FIRST before slower preset/user libraries
+                            loaded = await loadBrowserDeviceByCategories(params.instrument_name, ["instruments", "plugins", "drums"]);
                         }
-                        if (Array.isArray(fx.parameters) && fx.parameters.length > 0) {
-                            const afterDevs = await targetTrack.get("devices", false);
-                            const fxDev = [...afterDevs].reverse().find((d) => normalizeText(d.raw.name).includes(normalizeText(fx.name)));
-                            if (fxDev) await applyDeviceParameters(fxDev, fx.parameters);
+                        if (!loaded) {
+                            loaded = await loadBrowserDeviceByCategories(params.instrument_name, ["sounds", "packs", "user_library", "collections"]);
+                        }
+                        if (!loaded && params.fallback_instrument) {
+                            console.log(`   🔄 [BUILD PART] '${params.instrument_name}' not found, falling back to '${params.fallback_instrument}'`);
+                            loaded = await loadBrowserDeviceByCategories(params.fallback_instrument, ["instruments", "drums", "sounds"]);
+                            if (loaded) loadedInstrumentName = params.fallback_instrument;
+                        } else if (loaded && !loadedInstrumentName) {
+                            loadedInstrumentName = params.instrument_name;
+                        }
+                        if (loaded) {
+                            await new Promise((r) => setTimeout(r, 850));
+                        }
+
+                        // Immediate Drum Rack shell guard: if an empty Drum Rack was loaded (0 filled pads), replace with populated kit!
+                        try {
+                            const checkDevs = await targetTrack.get("devices", false);
+                            if (checkDevs.length > 0) {
+                                const extInfo = await checkDevs[0].sendCommand("get_extended_info").catch(() => null);
+                                if (extInfo && extInfo.can_have_drum_pads && Number(extInfo.filled_drum_pads || 0) === 0) {
+                                    console.log(`   🥁 [DRUM GUARD] Empty Drum Rack detected on '${trackName}' -> replacing with populated Core Kit`);
+                                    await targetTrack.deleteDevice(0).catch(() => {});
+                                    for (const backupKit of ["808 Core Kit", "909 Core Kit", "606 Core Kit", "Impulse"]) {
+                                        const ok = await loadBrowserDeviceByCategories(backupKit, ["drums", "instruments", "packs"]);
+                                        if (ok) {
+                                            loadedInstrumentName = backupKit;
+                                            await new Promise((r) => setTimeout(r, 700));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (_) {}
+                    }
+
+                    // Apply real-time synth parameters (zero-preset sound design!)
+                    if (Array.isArray(params.device_parameters) && params.device_parameters.length > 0) {
+                        const updatedDevs = await targetTrack.get("devices", false);
+                        const primarySynth = updatedDevs[0];
+                        if (primarySynth) {
+                            await applyDeviceParameters(primarySynth, params.device_parameters);
                         }
                     }
-                }
 
-                // Set volume dB if requested
-                if (params.volume_db !== undefined) {
-                    try {
-                        const mixer = await targetTrack.get("mixer_device");
-                        const vol = await mixer.get("volume");
-                        await vol.set("value", dbToValue(parseFloat(params.volume_db)));
-                    } catch (_) {}
+                    // Load & configure optional Audio FX Chain (Saturator, EQ Eight, Chorus-Ensemble, Reverb, Drum Buss, etc.)
+                    if (Array.isArray(params.fx_chain)) {
+                        for (const fx of params.fx_chain) {
+                            if (!fx || !fx.name) continue;
+                            const currentDevs = await targetTrack.get("devices", false);
+                            const alreadyHas = currentDevs.some((d) => normalizeText(d.raw.name).includes(normalizeText(fx.name)));
+                            if (!alreadyHas) {
+                                const fxLoaded = await loadBrowserDeviceByCategories(fx.name, ["audio_effects", "plugins", "user_library"]);
+                                if (fxLoaded) await new Promise((r) => setTimeout(r, 550));
+                            }
+                            if (Array.isArray(fx.parameters) && fx.parameters.length > 0) {
+                                const afterDevs = await targetTrack.get("devices", false);
+                                const fxDev = [...afterDevs].reverse().find((d) => normalizeText(d.raw.name).includes(normalizeText(fx.name)));
+                                if (fxDev) await applyDeviceParameters(fxDev, fx.parameters);
+                            }
+                        }
+                    }
+
+                    // Set volume dB if requested
+                    if (params.volume_db !== undefined) {
+                        try {
+                            const mixer = await targetTrack.get("mixer_device");
+                            const vol = await mixer.get("volume");
+                            await vol.set("value", dbToValue(parseFloat(params.volume_db)));
+                        } catch (_) {}
+                    }
                 }
 
                 // Create or update MIDI clip in Session View slot (bypassing clip_slots & clip caches!)
@@ -1255,22 +1257,30 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                         }
                     }
 
-                    // 2. Check Arrangement timeline placement when song uses Arrangement View
-                    const expBeat = sp.expected_start_beat !== undefined ? parseFloat(sp.expected_start_beat) : placement.startBeat;
-                    if (!isAudioSample && placement.hasExistingArrangement && !Number.isNaN(expBeat)) {
+                    // 2. Check Arrangement timeline placement (supports single or multi-section expected_sections!)
+                    const secTargets = Array.isArray(sp.expected_sections) && sp.expected_sections.length > 0
+                        ? sp.expected_sections
+                        : (sp.expected_start_beat !== undefined ? [{ beat: parseFloat(sp.expected_start_beat), scene_index: 0, name: "" }] : []);
+                    const shouldCheckArr = !isAudioSample && (placement.hasExistingArrangement || secTargets.length > 1);
+                    if (shouldCheckArr && secTargets.length > 0) {
                         const arrClips = await tr.get("arrangement_clips", false).catch(() => []);
-                        const aligned = arrClips.some((ac) => Math.abs(parseFloat(ac.raw.start_time ?? -999) - expBeat) <= 1.0);
-                        if (!aligned) {
-                            // Recover from Session slot 0 clip and re-place at exact expected beat!
-                            const slots = await tr.get("clip_slots", false).catch(() => []);
-                            const slotWithClip = slots.find((s) => s.raw.has_clip);
-                            if (slotWithClip) {
-                                const sClip = await slotWithClip.get("clip", false).catch(() => null);
-                                if (sClip) {
-                                    await tr.duplicateClipToArrangement(sClip, expBeat).catch(() => {});
-                                    await ableton.song.set("back_to_arranger", false).catch(() => {});
-                                    const barNum = Math.round(expBeat / 4) + 1;
-                                    fixesApplied.push(`『${wantName}』の貼り付け位置を ${barNum}小節目へ自動修正`);
+                        const slots = await tr.get("clip_slots", false).catch(() => []);
+                        for (const st of secTargets) {
+                            const expBeat = parseFloat(st.beat);
+                            if (Number.isNaN(expBeat)) continue;
+                            const aligned = arrClips.some((ac) => Math.abs(parseFloat(ac.raw.start_time ?? -999) - expBeat) <= 1.0);
+                            if (!aligned) {
+                                const prefSlot = (st.scene_index !== undefined && slots[st.scene_index]?.raw?.has_clip)
+                                    ? slots[st.scene_index]
+                                    : slots.find((s) => s.raw.has_clip);
+                                if (prefSlot) {
+                                    const sClip = await prefSlot.get("clip", false).catch(() => null);
+                                    if (sClip) {
+                                        await tr.duplicateClipToArrangement(sClip, expBeat).catch(() => {});
+                                        await ableton.song.set("back_to_arranger", false).catch(() => {});
+                                        const barNum = Math.round(expBeat / 4) + 1;
+                                        fixesApplied.push(`『${wantName}』(${st.name || `${barNum}小節`})の貼り付け位置を ${barNum}小節目へ自動修正`);
+                                    }
                                 }
                             }
                         }

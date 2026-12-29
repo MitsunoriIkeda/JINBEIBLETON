@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppState } from '../hooks/useAppState';
 import type { TeamProvider } from '../hooks/useAppState';
+import { APP_VERSION } from '../constants/version';
 
 interface ConfigModalProps {
     isOpen: boolean;
@@ -171,7 +172,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({ isOpen, focusedCar, on
                         onClick={(e) => e.stopPropagation()}
                     >
                         <div className="window-header retro-text" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <span>JINBEIBLETON v2.0 — AI TEAM STUDIO</span>
+                            <span>JINBEIBLETON v{APP_VERSION} — AI TEAM STUDIO</span>
                             <button
                                 className={`lang-toggle-btn retro-text ${language === 'en-US' ? 'active-en' : 'active-jp'}`}
                                 onClick={() => setLanguage(language === 'ja-JP' ? 'en-US' : 'ja-JP')}

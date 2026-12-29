@@ -645,44 +645,277 @@ def _normalize_marker_token(s: str) -> str:
     return re.sub(r"[\s\-_]+", "", nfkc)
 
 
-def find_matching_marker_in_prompt(prompt_text: str, cues: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+CANONICAL_SECTIONS: List[Tuple[str, List[str], int]] = [
+    ("Intro", ["イントロ", "intro"], 0),
+    ("1A", ["1a", "aメロ", "1verse", "verse1", "verse"], 10),
+    ("1B", ["1b", "bメロ", "1pre", "prechorus1", "prechorus"], 20),
+    ("Chorus", ["1サビ", "サビ", "さび", "1chorus", "chorus", "hook"], 30),
+    ("Drop", ["1stdrop", "ドロップ", "drop"], 35),
+    ("2A", ["2a", "2番のaメロ", "2verse", "verse2"], 40),
+    ("2B", ["2b", "2番のbメロ", "2pre", "prechorus2"], 50),
+    ("2Chorus", ["2サビ", "2番のサビ", "2chorus"], 60),
+    ("Bridge", ["cメロ", "大サビ", "落ちサビ", "bridge", "breakdown"], 70),
+    ("Final Chorus", ["ラスサビ", "finalchorus", "lastchorus"], 80),
+    ("Outro", ["アウトロ", "エンディング", "outro", "ending"], 90),
+]
+
+
+def resolve_target_sections_from_prompt(
+    prompt_text: str,
+    cues: List[Dict[str, Any]],
+    default_bars: int = 8,
+) -> List[Dict[str, Any]]:
     """
-    Matches an Ableton Cue Point / Marker name mentioned in the user's prompt
-    (handling full-width Japanese characters like '１Ａ' -> '1a' and common section aliases).
+    Finds ALL Ableton markers / song sections requested in the user's prompt!
+    For example, "1Aとイントロと1Bを作って" returns [Intro, 1A, 1B] in chronological
+    timeline order, matching existing Ableton Cue Points when present and creating
+    non-overlapping sequential 8-bar sections for any requested section not yet marked.
     """
-    if not cues or not prompt_text:
-        return None
+    if not prompt_text:
+        return []
 
     norm_prompt = _normalize_marker_token(prompt_text)
-    alias_map = {
-        "サビ": ["サビ", "さび", "chorus", "hook"],
-        "aメロ": ["aメロ", "1a", "2a", "verse"],
-        "bメロ": ["bメロ", "1b", "2b", "prechorus", "pre"],
-        "cメロ": ["cメロ", "大サビ", "bridge"],
-        "イントロ": ["イントロ", "intro", "頭"],
-        "アウトロ": ["アウトロ", "outro", "エンディング", "ending"],
-        "ドロップ": ["ドロップ", "drop", "1stdrop", "2nddrop"],
-    }
+    remaining = norm_prompt
+    default_beats = float(max(4, default_bars) * 4)
 
-    # Sort cues longest-name-first so '1Aダッシュ' matches before '1A'
+    matched_sections: List[Dict[str, Any]] = []
+    matched_cue_names: set = set()
+
+    # 1. Direct match against existing Ableton Cue Points (longest name first so '1Aダッシュ' beats '1A')
     sorted_cues = sorted(
-        [c for c in cues if str(c.get("name") or "").strip()],
+        [c for c in (cues or []) if str(c.get("name") or "").strip()],
         key=lambda c: len(_normalize_marker_token(str(c.get("name") or ""))),
         reverse=True,
     )
     for cue in sorted_cues:
-        c_norm = _normalize_marker_token(str(cue.get("name") or ""))
-        if c_norm and c_norm in norm_prompt:
-            return cue
+        c_name = str(cue.get("name") or "").strip()
+        c_norm = _normalize_marker_token(c_name)
+        if c_norm and c_norm in remaining:
+            dur_b = float(cue.get("duration_beats") or default_beats)
+            sec_bars = max(4, min(16, int(round(dur_b / 4.0))))
+            matched_sections.append({
+                "name": c_name,
+                "start_beat": float(cue.get("time") or 0.0),
+                "bars": sec_bars,
+                "beats": float(sec_bars * 4),
+                "needs_marker": False,
+                "order_rank": 50,
+            })
+            matched_cue_names.add(c_norm)
+            remaining = remaining.replace(c_norm, " ")
 
-    # Alias fallback (e.g. user says "サビ" and marker is "Chorus")
-    for jp_key, group in alias_map.items():
-        if jp_key in norm_prompt:
-            for cue in sorted_cues:
-                c_norm = _normalize_marker_token(str(cue.get("name") or ""))
-                if any(tok in c_norm or c_norm in tok for tok in group):
-                    return cue
-    return None
+    # 2. Check canonical section names & aliases (including range expressions like "イントロからサビまで")
+    range_match = re.search(r"(イントロ|intro|1a|aメロ)から(1b|bメロ|サビ|chorus|アウトロ|outro)まで", norm_prompt)
+    explicit_canonicals: List[Tuple[str, List[str], int]] = []
+    if range_match:
+        start_tok, end_tok = range_match.group(1), range_match.group(2)
+        start_rank = next((rk for _, toks, rk in CANONICAL_SECTIONS if start_tok in toks), 0)
+        end_rank = next((rk for _, toks, rk in CANONICAL_SECTIONS if end_tok in toks), 30)
+        explicit_canonicals = [cs for cs in CANONICAL_SECTIONS if start_rank <= cs[2] <= end_rank and cs[2] != 35]
+    else:
+        # Sort tokens longest-first per canonical entry to avoid partial collisions
+        for canon_name, aliases, rank in CANONICAL_SECTIONS:
+            for al in sorted(aliases, key=len, reverse=True):
+                if al in remaining:
+                    explicit_canonicals.append((canon_name, aliases, rank))
+                    remaining = remaining.replace(al, " ")
+                    break
+
+    unplaced_canonicals: List[Tuple[str, int]] = []
+    for canon_name, aliases, rank in explicit_canonicals:
+        # See if an existing Ableton cue point matches one of this canonical section's aliases
+        found_existing = None
+        for cue in sorted_cues:
+            c_norm = _normalize_marker_token(str(cue.get("name") or ""))
+            if c_norm in matched_cue_names:
+                # Already matched directly; attach rank if needed
+                for ms in matched_sections:
+                    if _normalize_marker_token(ms["name"]) == c_norm:
+                        ms["order_rank"] = rank
+                found_existing = cue
+                break
+            if any(al == c_norm or (len(al) >= 2 and (al in c_norm or c_norm in al)) for al in aliases):
+                found_existing = cue
+                matched_cue_names.add(c_norm)
+                dur_b = float(cue.get("duration_beats") or default_beats)
+                sec_bars = max(4, min(16, int(round(dur_b / 4.0))))
+                matched_sections.append({
+                    "name": str(cue.get("name") or canon_name),
+                    "start_beat": float(cue.get("time") or 0.0),
+                    "bars": sec_bars,
+                    "beats": float(sec_bars * 4),
+                    "needs_marker": False,
+                    "order_rank": rank,
+                })
+                break
+        if found_existing is None:
+            unplaced_canonicals.append((canon_name, rank))
+
+    # 3. Place any requested canonical sections that don't have markers in Ableton yet!
+    if unplaced_canonicals:
+        unplaced_canonicals.sort(key=lambda x: x[1])
+        if not matched_sections:
+            # Brand-new or unmarked timeline: lay out sequentially from beat 0 (or after existing cues if arranging later sections)
+            cursor_beat = 0.0
+            if cues:
+                last_c = max(cues, key=lambda c: float(c.get("time") or 0.0))
+                if unplaced_canonicals[0][1] > 0:
+                    cursor_beat = float(last_c.get("time") or 0.0) + default_beats
+            for canon_name, rank in unplaced_canonicals:
+                matched_sections.append({
+                    "name": canon_name,
+                    "start_beat": cursor_beat,
+                    "bars": default_bars,
+                    "beats": default_beats,
+                    "needs_marker": True,
+                    "order_rank": rank,
+                })
+                cursor_beat += default_beats
+        else:
+            # Anchor around already-matched markers so e.g. Intro goes before 1A@32 and 1B goes after 1A@32!
+            matched_sections.sort(key=lambda s: s["start_beat"])
+            occupied = [(s["start_beat"], s["start_beat"] + s["beats"]) for s in matched_sections]
+
+            def _is_free(b_start: float, b_len: float) -> bool:
+                return all((b_start + b_len) <= o_s + 0.1 or b_start >= o_e - 0.1 for o_s, o_e in occupied)
+
+            first_anchor = matched_sections[0]
+            last_end = max(s["start_beat"] + s["beats"] for s in matched_sections)
+            for canon_name, rank in unplaced_canonicals:
+                placed_b = None
+                if rank < first_anchor.get("order_rank", 50) and first_anchor["start_beat"] >= default_beats:
+                    cand_b = first_anchor["start_beat"] - default_beats
+                    if _is_free(cand_b, default_beats):
+                        placed_b = cand_b
+                if placed_b is None:
+                    cand_b = last_end
+                    while not _is_free(cand_b, default_beats):
+                        cand_b += default_beats
+                    placed_b = cand_b
+                    last_end = max(last_end, placed_b + default_beats)
+                occupied.append((placed_b, placed_b + default_beats))
+                matched_sections.append({
+                    "name": canon_name,
+                    "start_beat": placed_b,
+                    "bars": default_bars,
+                    "beats": default_beats,
+                    "needs_marker": True,
+                    "order_rank": rank,
+                })
+
+    matched_sections.sort(key=lambda s: s["start_beat"])
+    return matched_sections
+
+
+def find_matching_marker_in_prompt(prompt_text: str, cues: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    secs = resolve_target_sections_from_prompt(prompt_text, cues)
+    if not secs:
+        return None
+    first = secs[0]
+    return {"name": first["name"], "time": first["start_beat"], "duration_beats": first["beats"]}
+
+
+def section_energy_profile(section_name: str, sec_idx: int, total_secs: int) -> Tuple[str, float, str]:
+    """Returns (role_tag, velocity_multiplier, default_automation_shape) for musical section contrast."""
+    low = _normalize_marker_token(section_name)
+    if any(k in low for k in ("intro", "イントロ", "頭")):
+        return ("intro", 0.78, "riser")
+    if any(k in low for k in ("outro", "アウトロ", "ending", "エンディング")):
+        return ("outro", 0.76, "fall")
+    if any(k in low for k in ("chorus", "サビ", "さび", "drop", "ドロップ", "hook")):
+        return ("chorus", 1.08, "swell")
+    if any(k in low for k in ("1b", "2b", "bメロ", "pre")):
+        return ("pre_chorus", 0.96, "riser")
+    if any(k in low for k in ("bridge", "cメロ", "落ちサビ")):
+        return ("bridge", 0.82, "swell")
+    if total_secs > 1 and sec_idx == 0:
+        return ("intro", 0.82, "riser")
+    return ("verse", 0.90, "lfo_wave")
+
+
+def adapt_notes_for_section(
+    base_notes: List[Dict[str, Any]],
+    section_name: str,
+    sec_idx: int,
+    total_secs: int,
+    source_beats: float,
+    target_beats: float,
+    is_drum: bool,
+) -> List[Dict[str, Any]]:
+    """
+    Creates musically distinct section arrangements (Intro sparse atmosphere, Verse pocket,
+    1B/Pre-Chorus build-up, Chorus full energy, Outro release) when deriving from a base pattern
+    or adjusting to a section's exact bar length.
+    """
+    if not base_notes:
+        return []
+    role, vel_mult, _ = section_energy_profile(section_name, sec_idx, total_secs)
+    src_len = max(4.0, float(source_beats or 32.0))
+    tgt_len = max(4.0, float(target_beats or src_len))
+
+    # Tile base notes if target section is longer than source pattern
+    tiled: List[Dict[str, Any]] = []
+    offset = 0.0
+    while offset < tgt_len - 0.01:
+        for n in base_notes:
+            nt = float(n["time"]) + offset
+            if nt >= tgt_len:
+                continue
+            copy_n = dict(n)
+            copy_n["time"] = round(nt, 4)
+            copy_n["duration"] = round(max(0.08, min(tgt_len - nt, float(n["duration"]))), 4)
+            tiled.append(copy_n)
+        offset += src_len
+
+    adapted: List[Dict[str, Any]] = []
+    for i, n in enumerate(tiled):
+        t = float(n["time"])
+        p = int(n["pitch"])
+        v = int(n["velocity"])
+        progress = t / tgt_len
+
+        if role == "intro":
+            if is_drum:
+                # Sparse intro drums: keep downbeat kicks & gentle hats, hold heavy snares until final bar pickup!
+                in_pickup = t >= max(0.0, tgt_len - 4.0)
+                if p in (38, 39) and not in_pickup:
+                    continue
+                if p == 36 and (t % 4.0) > 0.5 and not in_pickup:
+                    continue
+            else:
+                # Airier intro: skip busy off-beat 16th passing notes
+                if (t * 2.0) % 1.0 != 0 and i % 2 == 1:
+                    continue
+            v = int(round(v * (0.72 + 0.2 * progress)))
+        elif role == "pre_chorus":
+            # Gradual crescendo toward chorus + snare build in final 2 beats on drums
+            v = int(round(v * (0.86 + 0.24 * progress)))
+        elif role == "outro":
+            if is_drum and t >= tgt_len - 4.0 and p in (42, 46):
+                continue
+            v = int(round(v * (0.92 - 0.28 * progress)))
+        else:
+            v = int(round(v * vel_mult))
+
+        out_n = dict(n)
+        out_n["velocity"] = max(20, min(126, v))
+        adapted.append(out_n)
+
+    # Add a subtle 8th-note snare build in the last 2 beats of Pre-Chorus (1B/2B) drums!
+    if is_drum and role == "pre_chorus" and tgt_len >= 16.0:
+        build_start = tgt_len - 2.0
+        for step_i, bt in enumerate([build_start, build_start + 0.5, build_start + 1.0, build_start + 1.5]):
+            if not any(abs(float(x["time"]) - bt) < 0.1 and int(x["pitch"]) == 38 for x in adapted):
+                adapted.append({
+                    "pitch": 38,
+                    "time": round(bt, 4),
+                    "duration": 0.25,
+                    "velocity": min(124, 84 + step_i * 10),
+                    "muted": False,
+                })
+
+    adapted.sort(key=lambda x: (x["time"], x["pitch"]))
+    return adapted
 
 
 def is_team_composition_intent(text: str) -> bool:
@@ -866,9 +1099,9 @@ async def run_team_session(
     # Open a fresh AI Studio Chat session on the frontend
     await broadcast_fn({"type": "TEAM_CHAT_SESSION_START", "prompt": prompt_text})
 
-    # Fetch Ableton Cue Points (Markers) so commands like "1Aの部分アレンジして" target the exact marker beat!
+    # Fetch Ableton Cue Points (Markers) & resolve ALL requested sections (e.g. "1Aとイントロと1Bを作って" -> [Intro, 1A, 1B]!)
     cue_points: List[Dict[str, Any]] = []
-    matched_marker: Optional[Dict[str, Any]] = None
+    target_sections: List[Dict[str, Any]] = []
     try:
         async with httpx.AsyncClient(timeout=4.0) as cue_cli:
             cue_resp = await cue_cli.post(
@@ -878,13 +1111,22 @@ async def run_team_session(
             c_json = cue_resp.json()
             if c_json.get("status") == "success" and isinstance(c_json.get("data"), list):
                 cue_points = c_json["data"]
-                matched_marker = find_matching_marker_in_prompt(prompt_text, cue_points)
     except Exception as cue_err:
         print(f"⚠️ [MARKERS] Could not fetch cue points: {cue_err}")
 
+    target_sections = resolve_target_sections_from_prompt(prompt_text, cue_points, default_bars=8)
+    is_multi_section = len(target_sections) >= 2
+    matched_marker = target_sections[0] if len(target_sections) == 1 else None
+
     marker_context_line = ""
-    if matched_marker:
-        m_beat = float(matched_marker.get("time") or 0.0)
+    if is_multi_section:
+        sec_desc = ", ".join(
+            f"{s['name']} (Bar {int(round(s['start_beat']/4))+1}, {s['bars']} bars)"
+            for s in target_sections
+        )
+        marker_context_line = f"Target Sections to Build ({len(target_sections)} sections): {sec_desc}.\n"
+    elif matched_marker:
+        m_beat = float(matched_marker.get("start_beat") or 0.0)
         m_bar = int(round(m_beat / 4.0)) + 1
         marker_context_line = f"Target Marker: '{matched_marker.get('name')}' at beat {m_beat} (Bar {m_bar}).\n"
     elif cue_points:
@@ -900,11 +1142,16 @@ async def run_team_session(
         for cid, c in active_team.items()
     )
     await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": [lead_car_id]})
-    marker_notice = (
-        f"\n📍 マーカー『{matched_marker.get('name')}』（{int(round(float(matched_marker.get('time', 0))/4))+1}小節目〜）の位置に合わせて配置するワン！"
-        if matched_marker
-        else ""
-    )
+    if is_multi_section:
+        sec_jp = " ➔ ".join(
+            f"『{s['name']}』({int(round(s['start_beat']/4))+1}小節〜)"
+            for s in target_sections
+        )
+        marker_notice = f"\n📍 全{len(target_sections)}セクション（{sec_jp}）を一気に構築するワン！"
+    elif matched_marker:
+        marker_notice = f"\n📍 マーカー『{matched_marker.get('name')}』（{int(round(float(matched_marker.get('start_beat', 0))/4))+1}小節目〜）の位置に合わせて配置するワン！"
+    else:
+        marker_notice = ""
     await broadcast_fn({
         "type": "DOG_ADVICE",
         "advice": f"よし、チーム出動だワン！参加メンバー: {team_desc}！{marker_notice}\nみんなで作戦会議スタートだワン！🐾",
@@ -1022,9 +1269,10 @@ async def run_team_session(
     # Strictly preserve current Ableton BPM unless user explicitly asked for a new numeric BPM!
     target_bpm = locked_bpm if not allow_bpm_change else float(plan.get("bpm") or locked_bpm)
     target_key = str(plan.get("key") or current_key or "C Minor")
-    if matched_marker and isinstance(matched_marker.get("duration_beats"), (int, float)):
-        marker_bars = max(4, min(16, int(round(float(matched_marker["duration_beats"]) / 4.0))))
-        bars = marker_bars
+    if len(target_sections) == 1:
+        bars = max(4, min(16, int(target_sections[0]["bars"])))
+    elif is_multi_section:
+        bars = max(4, min(16, max(int(s["bars"]) for s in target_sections)))
     else:
         bars = max(4, min(16, int(plan.get("bars") or 8)))
     clip_beats = float(bars * 4)
@@ -1192,17 +1440,28 @@ async def run_team_session(
             f"{CAR_DISPLAY_NAMES.get(ocid, ocid)}({active_team[ocid]['model']}): {oprt.get('track_name')}"
             for ocid, oprt in part_assignments if oprt is not part
         )
+        multi_sec_instruction = ""
+        if is_multi_section:
+            sec_list_str = ", ".join(f'"{s["name"]}" ({int(s["beats"])} beats)' for s in target_sections)
+            multi_sec_instruction = (
+                f"IMPORTANT MULTI-SECTION REQUEST: Also include \"sections_notes\": {{ <section_name>: [[pitch, beat_from_0, dur, vel], ...] }} "
+                f"with distinct musical contrast for EACH section in [{sec_list_str}] "
+                "(e.g. Intro=sparse/atmospheric, 1A=pocket groove, 1B=rising build-up, Chorus=full energy)!\n"
+            )
         part_sys = (
             f"You are {car_jp} ({prov_jp} / {agent['model']}), specialist composer in an Ableton AI Team.\n"
             f"Teammates working with you: {teammates_line or 'Solo'}.\n"
             f"BPM={target_bpm}, Key={target_key}, Chords={chord_summary}.\n"
             f"{note_rule}\n"
+            f"{multi_sec_instruction}"
             "Include 'team_comment' in natural friendly Japanese talking to your AI teammates about how your part locks in with theirs!\n"
             "Output ONLY compact valid JSON matching:\n"
             f"{schema_hint}\n"
             "Note array format: [pitch_int, start_beat_float, duration_beats_float, velocity_int]."
         )
         part_user = f"Track: {part.get('track_name')} | Instrument: {part.get('instrument')} | Brief: {part.get('brief')} | Request: {prompt_text}"
+
+        part_max_tokens = min(3200, 1250 + 650 * len(target_sections)) if is_multi_section else 1650
 
         last_exc: Optional[Exception] = None
         parsed = None
@@ -1222,7 +1481,7 @@ async def run_team_session(
                     part_user,
                     keys,
                     local_cfg,
-                    max_tokens=1650,
+                    max_tokens=part_max_tokens,
                 )
                 parsed = extract_json_object(raw)
                 used_cand = cand
@@ -1238,6 +1497,48 @@ async def run_team_session(
         if last_exc is not None:
             raise last_exc
 
+        def _sanitize_note_list(raw_list: Any, limit_beats: float) -> List[Dict[str, Any]]:
+            out_notes: List[Dict[str, Any]] = []
+            vel_scale_loc = habit_vel / 90.0
+            for item in (raw_list or []):
+                try:
+                    if isinstance(item, list) and len(item) >= 3:
+                        p_val = int(round(float(item[0])))
+                        t_val = float(item[1])
+                        d_val = float(item[2])
+                        v_val = int(round(float(item[3]))) if len(item) > 3 else 90
+                        art_val = ""
+                    elif isinstance(item, dict):
+                        p_val = int(round(float(item.get("pitch", item.get("note", 60)))))
+                        t_val = float(item.get("time", item.get("start_time", item.get("start", 0.0))))
+                        d_val = float(item.get("duration", item.get("dur", 0.5)))
+                        v_val = int(round(float(item.get("velocity", item.get("vel", 90)))))
+                        art_val = str(item.get("articulation", ""))
+                    else:
+                        continue
+                except (ValueError, TypeError):
+                    continue
+
+                if t_val < 0 or t_val >= limit_beats:
+                    continue
+                p_val = snap_pitch_to_scale(p_val, allowed_pcs, is_drum=is_drum)
+                if t_val > 0.05 and (t_val * 2) % 1.0 != 0:
+                    t_val = max(0.0, t_val + random.uniform(-habit_swing * 0.5, habit_swing))
+                v_adj = max(20, min(126, int(round(v_val * vel_scale_loc))))
+                nd: Dict[str, Any] = {
+                    "pitch": p_val,
+                    "time": round(t_val, 4),
+                    "duration": round(max(0.08, min(limit_beats - t_val, d_val)), 4),
+                    "velocity": v_adj,
+                    "muted": False,
+                }
+                if art_val:
+                    nd["articulation"] = art_val
+                out_notes.append(nd)
+            return out_notes
+
+        raw_sections_map = parsed.get("sections_notes") if isinstance(parsed, dict) and isinstance(parsed.get("sections_notes"), dict) else {}
+
         if isinstance(parsed, dict):
             raw_notes = (
                 parsed.get("notes")
@@ -1246,6 +1547,9 @@ async def run_team_session(
                 or parsed.get("pattern")
                 or parsed.get("events")
             )
+            if raw_notes is None and raw_sections_map:
+                first_sec_list = next((v for v in raw_sections_map.values() if isinstance(v, list)), None)
+                raw_notes = first_sec_list
             if raw_notes is None:
                 for val in parsed.values():
                     if isinstance(val, list):
@@ -1254,52 +1558,44 @@ async def run_team_session(
         else:
             raw_notes = parsed
 
-        cleaned_notes: List[Dict[str, Any]] = []
-        vel_scale = habit_vel / 90.0
-        for item in (raw_notes or []):
-            try:
-                if isinstance(item, list) and len(item) >= 3:
-                    p_val = int(round(float(item[0])))
-                    t_val = float(item[1])
-                    d_val = float(item[2])
-                    v_val = int(round(float(item[3]))) if len(item) > 3 else 90
-                    art_val = ""
-                elif isinstance(item, dict):
-                    p_val = int(round(float(item.get("pitch", item.get("note", 60)))))
-                    t_val = float(item.get("time", item.get("start_time", item.get("start", 0.0))))
-                    d_val = float(item.get("duration", item.get("dur", 0.5)))
-                    v_val = int(round(float(item.get("velocity", item.get("vel", 90)))))
-                    art_val = str(item.get("articulation", ""))
-                else:
-                    continue
-            except (ValueError, TypeError):
-                continue
+        cleaned_notes = _sanitize_note_list(raw_notes, clip_beats)
 
-            if t_val < 0 or t_val >= clip_beats:
-                continue
-            p_val = snap_pitch_to_scale(p_val, allowed_pcs, is_drum=is_drum)
-            # Apply subtle producer micro-timing habit on off-beats
-            if t_val > 0.05 and (t_val * 2) % 1.0 != 0:
-                t_val = max(0.0, t_val + random.uniform(-habit_swing * 0.5, habit_swing))
-            v_adj = max(20, min(126, int(round(v_val * vel_scale))))
-            note_dict: Dict[str, Any] = {
-                "pitch": p_val,
-                "time": round(t_val, 4),
-                "duration": round(max(0.08, min(clip_beats - t_val, d_val)), 4),
-                "velocity": v_adj,
-                "muted": False,
+        # Build per-section note map when multiple sections were requested!
+        per_section_notes: Dict[str, List[Dict[str, Any]]] = {}
+        if is_multi_section:
+            norm_sec_lookup = {
+                _normalize_marker_token(k): v
+                for k, v in raw_sections_map.items()
+                if isinstance(v, list)
             }
-            if art_val:
-                note_dict["articulation"] = art_val
-            cleaned_notes.append(note_dict)
+            for s_idx, sec_info in enumerate(target_sections):
+                s_name = sec_info["name"]
+                s_beats = float(sec_info["beats"])
+                bespoke_raw = norm_sec_lookup.get(_normalize_marker_token(s_name))
+                bespoke_clean = _sanitize_note_list(bespoke_raw, s_beats) if bespoke_raw else []
+                if bespoke_clean:
+                    per_section_notes[s_name] = bespoke_clean
+                else:
+                    per_section_notes[s_name] = adapt_notes_for_section(
+                        cleaned_notes,
+                        section_name=s_name,
+                        sec_idx=s_idx,
+                        total_secs=len(target_sections),
+                        source_beats=clip_beats,
+                        target_beats=s_beats,
+                        is_drum=is_drum,
+                    )
+            if not cleaned_notes and per_section_notes:
+                cleaned_notes = next((ns for ns in per_section_notes.values() if ns), [])
+
+        total_composed_notes = sum(len(v) for v in per_section_notes.values()) if per_section_notes else len(cleaned_notes)
 
         team_comment = ""
         if isinstance(parsed, dict):
             team_comment = str(parsed.get("team_comment") or parsed.get("comment") or "").strip()
         if not team_comment:
-            auto_tag = str((parsed if isinstance(parsed, dict) else {}).get("automation_shape") or part.get("automation_shape") or "")
-            auto_phrase = f"（フィルター『{auto_tag}』オートメーション付き）" if auto_tag and auto_tag != "none" and not is_drum else ""
-            team_comment = f"『{part.get('track_name')}』（{part.get('instrument')}）で {len(cleaned_notes)}音のフレーズを組んだよ{auto_phrase}！他のパートとバッチリ噛み合うはず！"
+            sec_tag = f"（{'・'.join(s['name'] for s in target_sections)} 全{len(target_sections)}セクション展開）" if is_multi_section else ""
+            team_comment = f"『{part.get('track_name')}』（{part.get('instrument')}）{sec_tag}で計 {total_composed_notes}音のフレーズを組んだよ！他のパートとバッチリ噛み合うはず！"
 
         peer_targets = [CAR_DISPLAY_NAMES.get(oc, oc) for oc in working_cars if oc != car_id]
         await emit_team_chat(
@@ -1313,7 +1609,7 @@ async def run_team_session(
         )
         await broadcast_fn({
             "type": "DOG_ADVICE",
-            "advice": f"✨ {car_jp}が『{part.get('track_name')}』のフレーズ（{len(cleaned_notes)}音）を完成させたワン！いい会話してるワン！🐾",
+            "advice": f"✨ {car_jp}が『{part.get('track_name')}』のフレーズ（計{total_composed_notes}音）を完成させたワン！いい会話してるワン！🐾",
         })
 
         return {
@@ -1321,6 +1617,7 @@ async def run_team_session(
             "used_model": used_cand["model"],
             "part": part,
             "notes": cleaned_notes,
+            "per_section_notes": per_section_notes,
             "synth_tweaks": parsed if isinstance(parsed, dict) else {},
             "is_strings": is_strings,
             "is_drum": is_drum,
@@ -1358,7 +1655,7 @@ async def run_team_session(
     expected_tracks_for_qa: List[Dict[str, Any]] = []
     remaining_cars = list(working_cars)
     shared_arrange_beat: Optional[float] = (
-        float(matched_marker.get("time")) if matched_marker and matched_marker.get("time") is not None else None
+        float(target_sections[0]["start_beat"]) if target_sections else None
     )
 
     # Determine genre drum kit preferences & whether sidechain from drums should be active
@@ -1389,14 +1686,24 @@ async def run_team_session(
             )
             await broadcast_fn({"type": "BPM", "value": int(round(target_bpm))})
 
-        # Optional named section markers layout when user asks for song sections and none exist yet
-        plan_sections = plan.get("sections") if isinstance(plan.get("sections"), list) else []
-        if not part_errors and not cue_points and len(plan_sections) >= 2 and any(k in t_low for k in ["構成", "展開", "1曲", "一曲", "イントロ"]):
-            sec_payload = [{"name": str(s), "beat": idx * clip_beats} for idx, s in enumerate(plan_sections[:6])]
+        # Ensure any newly requested section markers exist on the Arrangement timeline!
+        missing_markers = [
+            {"name": str(s["name"]), "beat": float(s["start_beat"])}
+            for s in target_sections if s.get("needs_marker")
+        ]
+        if not part_errors and missing_markers:
             await bridge.post(
                 "http://localhost:8005/api/v1/ableton/execute",
-                json={"action": "ensure_section_markers", "params": {"sections": sec_payload}},
+                json={"action": "ensure_section_markers", "params": {"sections": missing_markers}},
             )
+        else:
+            plan_sections = plan.get("sections") if isinstance(plan.get("sections"), list) else []
+            if not part_errors and not cue_points and not target_sections and len(plan_sections) >= 2 and any(k in t_low for k in ["構成", "展開", "1曲", "一曲", "イントロ"]):
+                sec_payload = [{"name": str(s), "beat": idx * clip_beats} for idx, s in enumerate(plan_sections[:6])]
+                await bridge.post(
+                    "http://localhost:8005/api/v1/ableton/execute",
+                    json={"action": "ensure_section_markers", "params": {"sections": sec_payload}},
+                )
 
         for res in composed_results:
             if isinstance(res, Exception):
@@ -1436,15 +1743,17 @@ async def run_team_session(
                             "is_drum": False,
                             "expected_start_beat": shared_arrange_beat,
                         })
+                        # Only show stage drag-and-drop cassette if Ableton could NOT mount it directly
+                        if not (imp_data.get("placed_in_arrangement") or imp_data.get("loaded_via_browser")):
+                            await broadcast_fn({
+                                "type": "SAMPLE_GENERATED",
+                                "file": s_res["public_url"],
+                                "prompt": part.get("search_query", "Sample Loop"),
+                                "bpm": target_bpm,
+                                "key": target_key,
+                            })
                     else:
                         part_errors.append(f"サンプル読込失敗: {imp_json.get('msg', 'Unknown')}")
-                    await broadcast_fn({
-                        "type": "SAMPLE_GENERATED",
-                        "file": s_res["public_url"],
-                        "prompt": part.get("search_query", "Sample Loop"),
-                        "bpm": target_bpm,
-                        "key": target_key,
-                    })
                 else:
                     part_errors.append(f"サンプル未検出: {s_res.get('msg', '')}")
                 if cid in remaining_cars:
@@ -1483,22 +1792,16 @@ async def run_team_session(
                     "max_val": min(0.88, round(base_cut + 0.26, 2)),
                 })
 
-            # Strings Articulation (Keyswitches + Legato Overlap + CC1/CC11 MIDI Export!)
-            if res.get("is_strings"):
-                is_3rd_party_orch = inst_name not in ("Wavetable", "Drift", "Operator", "Analog", "Simpler", "Electric")
-                notes, cc_midi_url = apply_strings_articulation_and_export_cc_midi(
+            # Strings Articulation (Keyswitches + Legato Overlap! Do NOT pop up floating MIDI icon since mounted directly into Ableton!)
+            is_3rd_party_orch = inst_name not in ("Wavetable", "Drift", "Operator", "Analog", "Simpler", "Electric")
+            if res.get("is_strings") and not is_multi_section:
+                notes, _ = apply_strings_articulation_and_export_cc_midi(
                     notes,
                     bpm=target_bpm,
                     clip_length_beats=clip_beats,
                     include_keyswitches=is_3rd_party_orch,
                     expression_arc=str(tweaks.get("expression_arc") or "cinematic_swell"),
                 )
-                await broadcast_fn({
-                    "type": "SAMPLE_GENERATED",
-                    "file": cc_midi_url,
-                    "prompt": f"{part.get('track_name')} (CC1/CC11 Expressive MIDI)",
-                    "isMidi": True,
-                })
 
             await broadcast_fn({
                 "type": "STATUS",
@@ -1510,47 +1813,115 @@ async def run_team_session(
                 or (wants_sidechain and any(k in str(part.get("part_id", "") + " " + part.get("track_name", "")).lower() for k in ("bass", "chord", "pad", "key", "synth", "string")))
             )
 
-            try:
-                build_params: Dict[str, Any] = {
-                    "track_name": part.get("track_name", "AI Track"),
-                    "instrument_name": inst_name,
-                    "preset_query": part.get("preset_query") or "",
-                    "drum_kit_candidates": genre_drum_kits if res.get("is_drum") else [],
-                    "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
-                    "color_index": recipe.get("color_index", 11),
-                    "volume_db": recipe.get("volume_db", -6.5),
-                    "device_parameters": dev_params,
-                    "fx_chain": recipe.get("fx_chain", []),
-                    "automations": automations,
-                    "clip_name": f"{part.get('track_name', 'Part')} ({target_key})",
-                    "clip_length_beats": clip_beats,
-                    "notes": notes,
-                    "fire_clip": True,
-                }
-                if shared_arrange_beat is not None:
-                    build_params["arrange_start_beat"] = shared_arrange_beat
+            sections_to_write = (
+                target_sections
+                if is_multi_section
+                else [{
+                    "name": target_sections[0]["name"] if target_sections else "",
+                    "start_beat": shared_arrange_beat,
+                    "bars": bars,
+                    "beats": clip_beats,
+                }]
+            )
+            per_sec_map: Dict[str, List[Dict[str, Any]]] = res.get("per_section_notes") or {}
 
-                b_resp = await bridge.post(
-                    "http://localhost:8005/api/v1/ableton/execute",
-                    json={"action": "build_midi_part", "params": build_params},
-                )
-                b_json = b_resp.json()
-                if b_json.get("status") == "success":
-                    b_data = b_json.get("data") or {}
-                    if shared_arrange_beat is None and isinstance(b_data.get("arrange_start_beat"), (int, float)):
-                        shared_arrange_beat = float(b_data["arrange_start_beat"])
-                    used_inst = b_data.get("instrument") or inst_name
-                    executed_summaries.append(f"『{part.get('track_name')}』({used_inst}: {len(notes)}音)")
+            try:
+                used_inst = inst_name
+                total_written_notes = 0
+                qa_section_entries: List[Dict[str, Any]] = []
+
+                for sec_i, sec_item in enumerate(sections_to_write):
+                    sec_label = str(sec_item.get("name") or "")
+                    sec_beats = float(sec_item.get("beats") or clip_beats)
+                    sec_notes = per_sec_map.get(sec_label, notes) if (is_multi_section and sec_label) else notes
+                    if res.get("is_strings") and is_multi_section and sec_notes:
+                        sec_notes, _ = apply_strings_articulation_and_export_cc_midi(
+                            sec_notes,
+                            bpm=target_bpm,
+                            clip_length_beats=sec_beats,
+                            include_keyswitches=is_3rd_party_orch,
+                            expression_arc=str(tweaks.get("expression_arc") or "cinematic_swell"),
+                        )
+
+                    # Tailor section automation curve per section energy (Intro=riser, 1A=lfo_wave, 1B=riser, Chorus=swell, Outro=fall)
+                    sec_automations = list(automations)
+                    if is_multi_section and not res.get("is_drum"):
+                        _, _, sec_auto_shape = section_energy_profile(sec_label, sec_i, len(sections_to_write))
+                        base_cut = float(tweaks.get("cutoff_norm")) if isinstance(tweaks.get("cutoff_norm"), (int, float)) else 0.42
+                        min_c = 0.20 if sec_i == 0 else max(0.22, round(base_cut - 0.12, 2))
+                        max_c = 0.50 if sec_i == 0 else min(0.90, round(base_cut + 0.28, 2))
+                        sec_automations = [{
+                            "parameter_name": "cutoff",
+                            "shape": sec_auto_shape,
+                            "min_val": min_c,
+                            "max_val": max_c,
+                        }]
+
+                    clip_title = (
+                        f"{part.get('track_name', 'Part')} - {sec_label}"
+                        if sec_label
+                        else f"{part.get('track_name', 'Part')} ({target_key})"
+                    )
+                    build_params: Dict[str, Any] = {
+                        "track_name": part.get("track_name", "AI Track"),
+                        "reuse_track": True,
+                        "skip_device_setup": (sec_i > 0),
+                        "scene_index": sec_i if is_multi_section else None,
+                        "overwrite_slot": True if is_multi_section else None,
+                        "force_arrangement": True if (is_multi_section or bool(target_sections)) else False,
+                        "instrument_name": inst_name,
+                        "preset_query": part.get("preset_query") or "",
+                        "drum_kit_candidates": genre_drum_kits if res.get("is_drum") else [],
+                        "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
+                        "color_index": recipe.get("color_index", 11),
+                        "volume_db": recipe.get("volume_db", -6.5),
+                        "device_parameters": dev_params,
+                        "fx_chain": recipe.get("fx_chain", []),
+                        "automations": sec_automations,
+                        "clip_name": clip_title,
+                        "clip_length_beats": sec_beats,
+                        "notes": sec_notes,
+                        "fire_clip": (not is_multi_section),
+                    }
+                    # Clean None keys
+                    build_params = {k: v for k, v in build_params.items() if v is not None}
+                    if sec_item.get("start_beat") is not None:
+                        build_params["arrange_start_beat"] = float(sec_item["start_beat"])
+
+                    b_resp = await bridge.post(
+                        "http://localhost:8005/api/v1/ableton/execute",
+                        json={"action": "build_midi_part", "params": build_params},
+                    )
+                    b_json = b_resp.json()
+                    if b_json.get("status") == "success":
+                        b_data = b_json.get("data") or {}
+                        placed_b = b_data.get("arrange_start_beat")
+                        if shared_arrange_beat is None and isinstance(placed_b, (int, float)):
+                            shared_arrange_beat = float(placed_b)
+                        if b_data.get("instrument"):
+                            used_inst = b_data["instrument"]
+                        total_written_notes += len(sec_notes)
+                        if isinstance(placed_b, (int, float)):
+                            qa_section_entries.append({
+                                "beat": float(placed_b),
+                                "scene_index": sec_i,
+                                "name": sec_label,
+                            })
+                    else:
+                        part_errors.append(f"{part.get('track_name')}({sec_label}): {b_json.get('msg', 'Bridge error')}")
+
+                if total_written_notes > 0:
+                    sec_suffix = f" × {len(sections_to_write)}セクション" if is_multi_section else ""
+                    executed_summaries.append(f"『{part.get('track_name')}』({used_inst}{sec_suffix}: 計{total_written_notes}音)")
                     expected_tracks_for_qa.append({
                         "track_name": part.get("track_name", "AI Track"),
                         "type": "midi",
                         "is_drum": bool(res.get("is_drum")),
                         "fallback_instrument": recipe.get("fallback_instrument", "Wavetable"),
                         "expected_start_beat": shared_arrange_beat,
+                        "expected_sections": qa_section_entries,
                         "sidechain_from": "Drums" if part_wants_sc else "",
                     })
-                else:
-                    part_errors.append(f"{part.get('track_name')}: {b_json.get('msg', 'Bridge error')}")
             except Exception as w_err:
                 part_errors.append(f"{part.get('track_name')}: {format_exc(w_err)[:100]}")
 

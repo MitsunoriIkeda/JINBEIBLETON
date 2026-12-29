@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { APP_VERSION } from '../constants/version';
 
 interface UpdateMetadata {
     version: string;
@@ -7,7 +8,7 @@ interface UpdateMetadata {
     release_notes?: string;
 }
 
-const CURRENT_VERSION = "2.1.0"; // Hardcoded current app version
+const CURRENT_VERSION = APP_VERSION;
 const UPDATE_CHECK_URL = "https://raw.githubusercontent.com/MitsunoriIkeda/for-ableton-AI-controller/main/version.json";
 
 export const UpdateNotifier: React.FC = () => {

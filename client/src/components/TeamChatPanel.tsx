@@ -76,8 +76,8 @@ export const TeamChatPanel: React.FC<TeamChatPanelProps> = ({
                 className="retro-text"
                 style={{
                     position: 'absolute',
-                    top: '2.2%',
-                    right: '2%',
+                    top: '10.8%',
+                    left: '3%',
                     zIndex: 1100,
                     background: 'rgba(10, 14, 44, 0.9)',
                     border: '2px solid #44d4ff',
@@ -103,14 +103,14 @@ export const TeamChatPanel: React.FC<TeamChatPanelProps> = ({
 
     return (
         <motion.div
-            initial={{ opacity: 0, x: 24 }}
+            initial={{ opacity: 0, x: -24 }}
             animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: 24 }}
+            exit={{ opacity: 0, x: -24 }}
             style={{
                 position: 'absolute',
-                top: '2.2%',
-                right: '1.8%',
-                width: '29%',
+                top: '10.8%',
+                left: '3%',
+                width: '27.5%',
                 maxHeight: '46%',
                 zIndex: 1100,
                 background: 'rgba(10, 14, 42, 0.88)',
