@@ -152,9 +152,22 @@ def detect_explicit_part_requests(prompt_text: str) -> Tuple[List[str], bool]:
         ("melody", ("メロディ", "リード", "lead", "シンセリード", "カウンターメロ", "オブリ")),
         ("sample", ("splice", "スプライス", "サンプルループ", "オーディオ素材")),
     ]
+
+    # 1. Explicit "<instrument>だけ / のみ" overrides everything (e.g. "ボーカルのメロディを包み込むようなストリングスを2サビ部分だけ、ストリングスだけを打ち込んで！")
+    only_roles: List[str] = []
+    for role, toks in role_patterns:
+        tok_re = "|".join(re.escape(t) for t in sorted(toks, key=len, reverse=True))
+        if re.search(rf"(?:{tok_re})(?:の)?(?:パート|トラック)?(?:だけ|のみ)", low):
+            only_roles.append(role)
+    if only_roles:
+        return only_roles, True
+
+    # Strip contextual references to existing vocal melody ("ボーカルのメロディ", "歌のメロディ") before matching synth lead role
+    cleaned_low = re.sub(r"(?:ボーカル|歌|vo|vocal)の(?:メロディ|メロ)", " ", low)
+
     found: List[str] = []
     for role, toks in role_patterns:
-        if any(tok in low for tok in toks):
+        if any(tok in cleaned_low for tok in toks):
             found.append(role)
     return found, (bool(found) and not open_arrange)
 
@@ -716,6 +729,26 @@ def resolve_target_sections_from_prompt(
         return []
 
     norm_prompt = _normalize_marker_token(prompt_text)
+
+    # Check if producer explicitly scoped generation to specific section(s) with "〜(の)(部分)だけ"
+    # (e.g. "2Aと2Bのストリングスがいい感じなんだけど...2サビ部分だけ打ち込んで！" -> ONLY target 2サビ, never touch 2A/2B!)
+    all_sec_tokens: List[str] = []
+    for c in (cues or []):
+        cn = _normalize_marker_token(str(c.get("name") or ""))
+        if cn:
+            all_sec_tokens.append(cn)
+    for _, aliases, _ in CANONICAL_SECTIONS:
+        all_sec_tokens.extend(aliases)
+    uniq_sec_tokens = sorted(set(t for t in all_sec_tokens if t), key=len, reverse=True)
+    if uniq_sec_tokens:
+        tok_alt = "|".join(re.escape(t) for t in uniq_sec_tokens)
+        only_matches = re.findall(
+            rf"((?:{tok_alt})(?:(?:と|や|、|,)(?:{tok_alt}))*)(?:の)?(?:部分|箇所|ところ|パート|セクション)?だけ",
+            norm_prompt,
+        )
+        if only_matches:
+            norm_prompt = " ".join(only_matches)
+
     remaining = norm_prompt
     default_beats = float(max(4, default_bars) * 4)
 

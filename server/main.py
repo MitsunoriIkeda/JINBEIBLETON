@@ -408,6 +408,7 @@ class VoiceCommand(BaseModel):
     teamCars: dict = {}
     structureAnalysisEngine: str = "local"
     chordNotes: list = []
+    fromVoice: bool = False
 
 _last_dropped_als_path: str = ""
 
@@ -690,9 +691,9 @@ async def process_audio_bytes_and_command(
             
         text = trans_res["text"]
         
-        # --- MODE-AWARE STT NOISE FILTER ---
-        junk_words = ["もしもし", "申し訳ございません", "失礼しました", "すみません", "ご視聴ありがとうございました", "注目の話題", "告発", "字幕", "放送大学", "おやすみなさい"]
-        if any(word in text for word in junk_words) or len(text) > 180:
+        # --- MODE-AWARE STT NOISE FILTER (Voice recordings only; allow long producer instructions!) ---
+        junk_words = ["ご視聴ありがとうございました", "注目の話題", "告発", "字幕", "放送大学", "おやすみなさい", "バーチャルさゆり", "さゆりです", "二次元の姿", "チャンネル登録"]
+        if any(word in text for word in junk_words) or len(text) > 2000:
             print(f"🚫 [SERVER] BLOCKING STT HALLUCINATION: '{text}'")
             return {"status": "success", "results": []}
 
@@ -734,7 +735,8 @@ async def process_audio_bytes_and_command(
             teamCars=parsed_team_cars,
             sampleEngine=sampleEngine,
             midiEngine=midiEngine,
-            structureAnalysisEngine=transcriptionEngine
+            structureAnalysisEngine=transcriptionEngine,
+            fromVoice=True,
         )
         
         res = await process_voice_command(cmd)
@@ -956,11 +958,12 @@ async def transcribe_and_command(
 async def process_voice_command(command: VoiceCommand):
     global _models_listed, _last_advisor_response, _pending_advisor_actions
 
-    # --- SERVER-SIDE STT NOISE FILTER ---
-    junk_words = ["注目の話題", "告発", "字幕", "ご視聴", "放送大学", "おやすみなさい", "話題の", "話題を", "バーチャルさゆり", "さゆりです", "二次元の姿", "チャンネル登録"]
-    if any(word in command.text for word in junk_words) or len(command.text) > 100:
-        print(f"🚫 [SERVER] BLOCKING STT HALLUCINATION: '{command.text}'")
-        return {"status": "success", "results": []} # Silently ignore
+    # --- SERVER-SIDE STT NOISE FILTER (ONLY for microphone STT hallucinations; NO character limit on typed prompts!) ---
+    if command.fromVoice:
+        junk_words = ["注目の話題", "告発", "字幕", "ご視聴", "放送大学", "おやすみなさい", "バーチャルさゆり", "さゆりです", "二次元の姿", "チャンネル登録"]
+        if any(word in command.text for word in junk_words):
+            print(f"🚫 [SERVER] BLOCKING STT HALLUCINATION: '{command.text}'")
+            return {"status": "success", "results": []}
 
     # --- STT CORRECTION MAP (Fixing mis-transcriptions) ---
     # Using regex to handle spaces like "右 データ" or "右 の データ"
