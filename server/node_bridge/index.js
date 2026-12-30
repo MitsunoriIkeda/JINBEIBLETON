@@ -71,12 +71,16 @@ async function applyDeviceParameters(device, paramList) {
 
         let matched = devParams.find((p) => {
             const pNorm = normalizeText(p.raw.name || "");
-            return candidates.some((c) => pNorm === c);
+            return pNorm.length >= 2 && candidates.some((c) => c.length >= 2 && pNorm === c);
         });
         if (!matched) {
             matched = devParams.find((p) => {
                 const pNorm = normalizeText(p.raw.name || "");
-                return candidates.some((c) => pNorm.includes(c) || c.includes(pNorm));
+                return (
+                    pNorm.length >= 2 &&
+                    pNorm !== "deviceon" &&
+                    candidates.some((c) => c.length >= 2 && (pNorm.includes(c) || c.includes(pNorm)))
+                );
             });
         }
         if (!matched) continue;
@@ -237,14 +241,18 @@ async function wireSidechainOnTrack(targetTrack, sourceTrackName) {
     }
 }
 
-async function loadBrowserDeviceByCategories(searchName, categories) {
+async function loadBrowserDeviceByCategories(searchName, categories, options = {}) {
     if (!searchName) return false;
     const norm = normalizeText(searchName);
     if (!norm) return false;
+    const opts = {
+        excludeAudioFiles: options.excludeAudioFiles !== false,
+        requireKit: Boolean(options.requireKit),
+    };
     for (const cat of categories) {
         try {
             const items = await browser.get(cat);
-            if (items && (await searchAndLoad(items, norm))) {
+            if (items && (await searchAndLoad(items, norm, 0, opts))) {
                 return true;
             }
         } catch (e) {
@@ -320,20 +328,34 @@ function dbToValue(db) {
 }
 
 
+const RAW_AUDIO_FILE_RE = /\.(wav|aif|aiff|mp3|flac|ogg|m4a|mid|midi)$/i;
+
 // --- HELPER: Recursively search Browser items and load the best match ---
-async function searchAndLoad(items, searchName, depth = 0) {
+async function searchAndLoad(items, searchName, depth = 0, options = {}) {
     if (depth > 6) return false;
-    
+    const excludeAudio = options.excludeAudioFiles !== false;
+    const requireKit = Boolean(options.requireKit);
     const normalizedSearch = normalizeText(searchName);
     let bestMatch = null;
+
+    const isEligibleItem = (rawName, isLoadable) => {
+        if (!isLoadable) return false;
+        if (excludeAudio && RAW_AUDIO_FILE_RE.test(rawName)) return false;
+        if (requireKit) {
+            const low = rawName.toLowerCase();
+            if (!low.includes("kit") && !low.endsWith(".adg")) return false;
+        }
+        return true;
+    };
 
     // 1st pass: Look for Exact Match in current level
     for (const item of items) {
         const rawName = item.raw ? item.raw.name : (item.name || "");
-        const name = normalizeText(rawName);
+        const name = normalizeText(rawName.replace(/\.(adg|adv|vstpreset|aupreset)$/i, ""));
+        const fullNorm = normalizeText(rawName);
         const isLoadable = item.raw ? item.raw.is_loadable : item.is_loadable;
         
-        if (isLoadable && name === normalizedSearch) {
+        if (isEligibleItem(rawName, isLoadable) && (name === normalizedSearch || fullNorm === normalizedSearch)) {
             console.log(`   🎯 [BROWSER] Exact Match Found: "${rawName}"`);
             await browser.loadItem(item);
             return true;
@@ -347,11 +369,7 @@ async function searchAndLoad(items, searchName, depth = 0) {
         const isLoadable = item.raw ? item.raw.is_loadable : item.is_loadable;
         const isFolder = item.raw ? item.raw.is_folder : item.is_folder;
 
-        // Partial match at this level (only if it's the exact keyword or very close)
-        if (isLoadable && (name.includes(normalizedSearch) || normalizedSearch.includes(name))) {
-            // We'll keep this as a candidate but priority is lower than recursion 
-            // if we want to find the "real" device in a subfolder.
-            // However, usually native devices are at top levels or specific folders.
+        if (isEligibleItem(rawName, isLoadable) && name.length >= 2 && (name.includes(normalizedSearch) || normalizedSearch.includes(name))) {
             bestMatch = item;
         }
 
@@ -359,7 +377,7 @@ async function searchAndLoad(items, searchName, depth = 0) {
             try {
                 const children = await item.get("children");
                 if (children && children.length > 0) {
-                    const found = await searchAndLoad(children, searchName, depth + 1);
+                    const found = await searchAndLoad(children, searchName, depth + 1, options);
                     if (found) return true;
                 }
             } catch (e) {}
@@ -616,13 +634,41 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 const secEnd = secStart + secDur;
                 const midiTracks = [];
                 const audioClips = [];
+                const sessionTracks = [];
 
-                // 1. Scan Arrangement View clips overlapping [secStart, secEnd]
-                for (const tr of allTracks) {
-                    const isMuted = await tr.get("mute").catch(() => false);
-                    if (isMuted) continue;
-                    const tName = await tr.get("name").catch(() => "Track");
+                // 1. Scan ALL tracks for full session state + exact Arrangement View clips overlapping [secStart, secEnd]
+                for (let tIdx = 0; tIdx < allTracks.length; tIdx++) {
+                    const tr = allTracks[tIdx];
+                    const isMuted = Boolean(await tr.get("mute").catch(() => false));
+                    const tName = String(await tr.get("name").catch(() => `Track ${tIdx + 1}`));
+                    const hasMidiIn = Boolean(await tr.get("has_midi_input").catch(() => false));
+                    const hasAudioIn = Boolean(await tr.get("has_audio_input").catch(() => false));
+                    const tDevs = await tr.get("devices", false).catch(() => []);
+                    const devNames = tDevs.map((d) => String(d.raw.name || "")).filter(Boolean);
                     const aClips = await tr.get("arrangement_clips", false).catch(() => []);
+
+                    let hasClipInSection = false;
+                    for (const ac of aClips) {
+                        const cs = parseFloat(ac.raw.start_time ?? 0);
+                        const ce = parseFloat(ac.raw.end_time ?? 0);
+                        if (!ac.raw.muted && ce > secStart + 0.05 && cs < secEnd - 0.05) {
+                            hasClipInSection = true;
+                            break;
+                        }
+                    }
+
+                    sessionTracks.push({
+                        index: tIdx,
+                        track_name: tName,
+                        muted: isMuted,
+                        is_midi: hasMidiIn,
+                        is_audio: hasAudioIn && !hasMidiIn,
+                        devices: devNames,
+                        has_clip_in_section: hasClipInSection,
+                        arrangement_clip_count: aClips.length,
+                    });
+
+                    if (isMuted) continue;
                     const trackNotes = [];
 
                     for (const ac of aClips) {
@@ -632,47 +678,122 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                         if (cEnd <= secStart + 0.05 || cStart >= secEnd - 0.05) continue;
 
                         if (ac.raw.is_midi_clip) {
-                            const rawNotes = await ac.getNotes(0, 0, 9999, 128).catch(() => []);
-                            const looping = await ac.get("looping").catch(() => false);
+                            // Fetch extended notes (including pre-zero notes if start_marker < 0)
+                            let rawNotes = await ac.sendCommand("get_notes_extended", {
+                                from_time: -9999,
+                                from_pitch: 0,
+                                time_span: 999999,
+                                pitch_span: 128,
+                            }).catch(() => null);
+                            if (!Array.isArray(rawNotes)) {
+                                rawNotes = await ac.getNotes(-9999, 0, 999999, 128).catch(() => []);
+                            }
+                            const sMarker = parseFloat(await ac.get("start_marker").catch(() => 0));
+                            const looping = Boolean(await ac.get("looping").catch(() => false));
                             const lStart = parseFloat(await ac.get("loop_start").catch(() => 0));
-                            const lEnd = parseFloat(await ac.get("loop_end").catch(() => (cEnd - cStart)));
-                            const loopSpan = Math.max(1, lEnd - lStart);
-                            const clipSpan = Math.max(1, cEnd - cStart);
-                            const repeats = looping ? Math.ceil(clipSpan / loopSpan) : 1;
+                            const lEnd = parseFloat(await ac.get("loop_end").catch(() => (sMarker + (cEnd - cStart))));
+                            const winStart = Math.max(cStart, secStart);
+                            const winEnd = Math.min(cEnd, secEnd);
 
-                            for (let rep = 0; rep < repeats; rep++) {
+                            const pushIfInWindow = (pitch, absStart, absEnd, vel) => {
+                                if (absEnd <= winStart + 0.02 || absStart >= winEnd - 0.02) return;
+                                const clStart = Math.max(winStart, absStart);
+                                const clEnd = Math.min(winEnd, absEnd);
+                                if (clEnd - clStart < 0.03) return;
+                                trackNotes.push({
+                                    pitch: parseInt(pitch, 10),
+                                    time: Number((clStart - secStart).toFixed(4)),
+                                    duration: Number((clEnd - clStart).toFixed(4)),
+                                    velocity: parseInt(vel ?? 90, 10),
+                                });
+                            };
+
+                            if (!looping || lEnd <= lStart + 0.05) {
+                                // Unlooped Arrangement Clip: timeline beat = cStart + (note_in_clip - start_marker)
                                 for (const n of rawNotes) {
-                                    const nStartInClip = parseFloat(n.time ?? n.start_time ?? 0) + (rep * loopSpan);
-                                    if (nStartInClip >= clipSpan) continue;
-                                    const absBeat = cStart + nStartInClip;
-                                    if (absBeat >= secStart - 0.05 && absBeat < secEnd) {
-                                        trackNotes.push({
-                                            pitch: n.pitch,
-                                            time: Math.max(0, Number((absBeat - secStart).toFixed(4))),
-                                            duration: parseFloat(n.duration ?? 0.5),
-                                            velocity: n.velocity ?? 90,
-                                        });
+                                    if (n.mute || n.muted) continue;
+                                    const nStart = parseFloat(n.start_time ?? n.time ?? 0);
+                                    const nDur = Math.max(0.05, parseFloat(n.duration ?? 0.5));
+                                    const absS = cStart + (nStart - sMarker);
+                                    const absE = absS + nDur;
+                                    pushIfInWindow(n.pitch, absS, absE, n.velocity);
+                                }
+                            } else {
+                                // Looped Arrangement Clip:
+                                // Phase A: initial pass from start_marker -> loop_end (if start_marker < loop_end)
+                                const loopSpan = lEnd - lStart;
+                                let firstPassSpan = 0;
+                                if (sMarker < lEnd) {
+                                    firstPassSpan = lEnd - sMarker;
+                                    for (const n of rawNotes) {
+                                        if (n.mute || n.muted) continue;
+                                        const nStart = parseFloat(n.start_time ?? n.time ?? 0);
+                                        const nDur = Math.max(0.05, parseFloat(n.duration ?? 0.5));
+                                        if (nStart + nDur <= sMarker + 0.01 || nStart >= lEnd - 0.01) continue;
+                                        const effS = Math.max(sMarker, nStart);
+                                        const effE = Math.min(lEnd, nStart + nDur);
+                                        const absS = cStart + (effS - sMarker);
+                                        const absE = cStart + (effE - sMarker);
+                                        pushIfInWindow(n.pitch, absS, absE, n.velocity);
+                                    }
+                                }
+                                // Phase B: subsequent [loop_start, loop_end) cycles until clip end
+                                const maxCycles = Math.min(128, Math.ceil(Math.max(0, winEnd - (cStart + firstPassSpan)) / loopSpan) + 1);
+                                const startCycle = sMarker >= lEnd ? -Math.floor((sMarker - lStart) / loopSpan) : 0;
+                                for (let rep = startCycle; rep < maxCycles; rep++) {
+                                    const cycleAnchor = cStart + firstPassSpan + rep * loopSpan;
+                                    if (cycleAnchor >= winEnd) break;
+                                    if (cycleAnchor + loopSpan <= winStart) continue;
+                                    for (const n of rawNotes) {
+                                        if (n.mute || n.muted) continue;
+                                        const nStart = parseFloat(n.start_time ?? n.time ?? 0);
+                                        const nDur = Math.max(0.05, parseFloat(n.duration ?? 0.5));
+                                        if (nStart + nDur <= lStart + 0.01 || nStart >= lEnd - 0.01) continue;
+                                        const effS = Math.max(lStart, nStart);
+                                        const effE = Math.min(lEnd, nStart + nDur);
+                                        const absS = cycleAnchor + (effS - lStart);
+                                        const absE = cycleAnchor + (effE - lStart);
+                                        pushIfInWindow(n.pitch, absS, absE, n.velocity);
                                     }
                                 }
                             }
                         } else if (ac.raw.is_audio_clip) {
                             const fPath = await ac.get("file_path").catch(() => "");
                             const sMarker = parseFloat(await ac.get("start_marker").catch(() => 0));
+                            const warping = Boolean(await ac.get("warping").catch(() => false));
+                            const looping = Boolean(await ac.get("looping").catch(() => false));
+                            const lStart = parseFloat(await ac.get("loop_start").catch(() => 0));
+                            const lEnd = parseFloat(await ac.get("loop_end").catch(() => 0));
+                            let warpMarkers = [];
+                            if (warping) {
+                                warpMarkers = await ac.sendCommand("get_warp_markers").catch(() => []);
+                            }
                             if (fPath) {
                                 audioClips.push({
                                     track_name: tName,
+                                    devices: devNames,
                                     clip_name: ac.raw.name || "",
                                     file_path: fPath,
                                     start_time: cStart,
                                     end_time: cEnd,
                                     start_marker: sMarker,
+                                    warping,
+                                    warp_markers: Array.isArray(warpMarkers) ? warpMarkers : [],
+                                    looping,
+                                    loop_start: lStart,
+                                    loop_end: lEnd,
                                 });
                             }
                         }
                     }
 
                     if (trackNotes.length > 0) {
-                        midiTracks.push({ track_name: tName, notes: trackNotes });
+                        trackNotes.sort((a, b) => a.time - b.time || a.pitch - b.pitch);
+                        midiTracks.push({
+                            track_name: tName,
+                            devices: devNames,
+                            notes: trackNotes,
+                        });
                     }
                 }
 
@@ -682,6 +803,8 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                         const isMuted = await tr.get("mute").catch(() => false);
                         if (isMuted) continue;
                         const tName = await tr.get("name").catch(() => "Track");
+                        const tDevs = await tr.get("devices", false).catch(() => []);
+                        const devNames = tDevs.map((d) => String(d.raw.name || "")).filter(Boolean);
                         const slots = await tr.get("clip_slots", false).catch(() => []);
                         const activeSlot = slots.find((s) => s.raw.is_playing && s.raw.has_clip) || slots.find((s) => s.raw.has_clip);
                         if (!activeSlot) continue;
@@ -693,6 +816,7 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                             if (rawNotes.length > 0) {
                                 midiTracks.push({
                                     track_name: tName,
+                                    devices: devNames,
                                     notes: rawNotes.map((n) => ({
                                         pitch: n.pitch,
                                         time: parseFloat(n.time ?? n.start_time ?? 0),
@@ -703,14 +827,19 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                             }
                         } else if (sClip.raw.is_audio_clip) {
                             const fPath = await sClip.get("file_path").catch(() => "");
+                            const warping = Boolean(await sClip.get("warping").catch(() => false));
+                            const warpMarkers = warping ? await sClip.sendCommand("get_warp_markers").catch(() => []) : [];
                             if (fPath) {
                                 audioClips.push({
                                     track_name: tName,
+                                    devices: devNames,
                                     clip_name: sClip.raw.name || "",
                                     file_path: fPath,
                                     start_time: secStart,
                                     end_time: secEnd,
                                     start_marker: 0,
+                                    warping,
+                                    warp_markers: Array.isArray(warpMarkers) ? warpMarkers : [],
                                 });
                             }
                         }
@@ -731,12 +860,13 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                     } catch (_) {}
                 }
 
-                console.log(`   🎧 [LISTEN SECTION] Beat ${secStart}..${secEnd}: ${midiTracks.length} MIDI tracks, ${audioClips.length} Audio stems`);
+                console.log(`   🎧 [LISTEN SECTION] Beat ${secStart}..${secEnd}: ${midiTracks.length} MIDI tracks, ${audioClips.length} Audio stems (${sessionTracks.length} total tracks)`);
                 return res.json({
                     status: "success",
                     data: {
                         start_beat: secStart,
                         duration_beats: secDur,
+                        session_tracks: sessionTracks,
                         midi_tracks: midiTracks,
                         audio_clips: audioClips,
                     },
@@ -1132,12 +1262,15 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                             loaded = await loadBrowserDeviceByCategories(params.preset_query, ["user_library", "sounds", "packs", "plugins"]);
                             if (loaded) loadedInstrumentName = params.preset_query;
                         }
-                        // 2. Avoid loading an empty 'Drum Rack' shell when a real drum kit is needed!
+                        // 2. Avoid loading an empty 'Drum Rack' shell or single raw .aif/.wav sample when a real drum kit is needed!
                         if (!loaded && normalizeText(params.instrument_name) === "drumrack") {
                             const customKits = Array.isArray(params.drum_kit_candidates) ? params.drum_kit_candidates : [];
-                            const kitCandidates = [...customKits, "808 Core Kit", "909 Core Kit", "606 Core Kit", "Core Kit", "Kit"];
+                            const kitCandidates = [...customKits, "808 Core Kit", "909 Core Kit", "606 Core Kit", "Session Kit", "Core Kit"];
                             for (const kit of kitCandidates) {
-                                loaded = await loadBrowserDeviceByCategories(kit, ["drums", "packs", "user_library"]);
+                                loaded = await loadBrowserDeviceByCategories(kit, ["drums", "packs", "user_library"], {
+                                    excludeAudioFiles: true,
+                                    requireKit: true,
+                                });
                                 if (loaded) {
                                     loadedInstrumentName = kit;
                                     break;
@@ -1286,6 +1419,17 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 let placedInArrangement = false;
                 if ((placement.hasExistingArrangement || params.force_arrangement === true) && params.place_in_arrangement !== false) {
                     try {
+                        // Cleanly remove any overlapping clip in [startBeat, startBeat + clipLengthBeats] on this track so redos/updates never collide
+                        const oldArrClips = await targetTrack.get("arrangement_clips", false).catch(() => []);
+                        const rangeStart = placement.startBeat + 0.05;
+                        const rangeEnd = placement.startBeat + clipLengthBeats - 0.05;
+                        for (const oc of oldArrClips) {
+                            const os = parseFloat(oc.raw.start_time ?? 0);
+                            const oe = parseFloat(oc.raw.end_time ?? 0);
+                            if (oe > rangeStart && os < rangeEnd) {
+                                await targetTrack.deleteClip(oc.raw.id).catch(() => {});
+                            }
+                        }
                         const arrClip = await targetTrack.duplicateClipToArrangement(clip, placement.startBeat);
                         placedInArrangement = true;
                         await ableton.song.set("back_to_arranger", false).catch(() => {});
@@ -1482,7 +1626,9 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 await ableton.song.view.set("selected_track", sTrack.raw.id);
                 let swapped = false;
                 if (params.sound_query) {
-                    swapped = await loadBrowserDeviceByCategories(params.sound_query, ["drums", "sounds", "packs", "user_library", "samples"]);
+                    swapped = await loadBrowserDeviceByCategories(params.sound_query, ["drums", "sounds", "packs", "user_library", "samples"], {
+                        excludeAudioFiles: false,
+                    });
                     if (swapped) await new Promise((r) => setTimeout(r, 700));
                 }
                 // Apply punch / weight / tone shaping FX if requested (e.g. "もっと重いスネアにして")
@@ -1545,7 +1691,9 @@ app.post("/api/v1/ableton/execute", async (req, res) => {
                 if (!placedInArrangement) {
                     await new Promise((r) => setTimeout(r, 600));
                     const stemName = path.parse(baseName).name;
-                    loadedInBrowser = await loadBrowserDeviceByCategories(stemName, ["user_library", "user_folders", "samples"]);
+                    loadedInBrowser = await loadBrowserDeviceByCategories(stemName, ["user_library", "user_folders", "samples"], {
+                        excludeAudioFiles: false,
+                    });
                 }
                 return res.json({
                     status: "success",

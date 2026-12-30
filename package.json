@@ -1,6 +1,6 @@
 {
   "name": "jinbeibleton",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "AI COCKPIT for Ableton Live by Mitsunori Ikeda",
   "main": "electron/main.js",
   "scripts": {

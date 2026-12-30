@@ -27,9 +27,13 @@ from orchestration.articulation_engine import (
 )
 from orchestration.sample_hunter import hunt_sample
 from orchestration.section_listener import (
+    _timeline_from_parsed_segments,
+    align_notes_to_chord_timeline,
+    classify_track_role,
     has_listen_intent,
     listen_and_analyze_section,
     split_listen_and_target_clauses,
+    summarize_section_arrangement,
 )
 
 try:
@@ -121,6 +125,38 @@ PROVIDER_LABELS = {
 
 # Serialize local Ollama calls so concurrent parts don't queue behind OLLAMA_NUM_PARALLEL=1 and hit httpx ReadTimeout
 _local_llm_semaphore = asyncio.Semaphore(1)
+
+# Remember tracks & roles from the most recent AI generation so "やり直して" overwrites cleanly & excludes old AI notes from chord detection
+_last_generated_track_names: List[str] = []
+_last_requested_part_roles: List[str] = []
+
+
+def detect_explicit_part_requests(prompt_text: str) -> Tuple[List[str], bool]:
+    """
+    Detects whether the producer asked for specific instrument part(s) ONLY
+    (e.g. 'ストリングス打ち込んで' -> ['strings'], strict=True) vs an open arrangement ('アレンジして', '膨らめて').
+    """
+    low = (prompt_text or "").lower()
+    open_arrange = any(
+        k in low
+        for k in (
+            "アレンジ", "arrange", "膨らま", "膨らめ", "厚みを", "豪華に",
+            "1曲", "一曲", "フルで", "曲を作", "全体", "バンド編成",
+        )
+    )
+    role_patterns = [
+        ("strings", ("ストリングス", "strings", "string", "弦", "バイオリン", "チェロ", "ヴィオラ", "オーケストラ")),
+        ("chords", ("ピアノ", "pf", "エレピ", "rhodes", "ローズ", "コードトラック", "バッキング", "パッド", "pad", "アルペジオ", "ギター", "guitar", "鍵盤", "keys")),
+        ("bass", ("ベース", "bass", "サブベース", "リーズベース", "reese")),
+        ("drums", ("ドラム", "ビート", "drum", "drums", "beat", "パーカッション", "リズム隊")),
+        ("melody", ("メロディ", "リード", "lead", "シンセリード", "カウンターメロ", "オブリ")),
+        ("sample", ("splice", "スプライス", "サンプルループ", "オーディオ素材")),
+    ]
+    found: List[str] = []
+    for role, toks in role_patterns:
+        if any(tok in low for tok in toks):
+            found.append(role)
+    return found, (bool(found) and not open_arrange)
 
 
 def format_exc(exc: BaseException) -> str:
@@ -374,7 +410,7 @@ async def call_llm_provider(
                 return 200, txt2
             return st1, txt1
 
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=110.0) as client:
             status_code, body_or_text = await _call_openai_once(client, target_model)
             if status_code == 200:
                 return body_or_text
@@ -440,7 +476,7 @@ async def call_llm_provider(
                 )
             return r
 
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=90.0) as client:
             resp = await _post_claude(client, target_model)
             if resp.status_code == 404 or "not_found_error" in resp.text:
                 for fb_claude in ("claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2", "claude-haiku-5-5"):
@@ -465,7 +501,7 @@ async def call_llm_provider(
             target_model = "deepseek-flash"
         elif target_model == "deepseek-reasoner":
             target_model = "deepseek-v4-pro"
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=90.0) as client:
             for ds_mdl in dict.fromkeys([target_model, "deepseek-flash", "deepseek-v4-pro"]):
                 resp = await client.post(
                     "https://api.deepseek.com/chat/completions",
@@ -697,7 +733,7 @@ def resolve_target_sections_from_prompt(
         c_norm = _normalize_marker_token(c_name)
         if c_norm and c_norm in remaining:
             dur_b = float(cue.get("duration_beats") or default_beats)
-            sec_bars = max(4, min(16, int(round(dur_b / 4.0))))
+            sec_bars = max(4, min(32, int(round(dur_b / 4.0))))
             matched_sections.append({
                 "name": c_name,
                 "start_beat": float(cue.get("time") or 0.0),
@@ -743,7 +779,7 @@ def resolve_target_sections_from_prompt(
                 found_existing = cue
                 matched_cue_names.add(c_norm)
                 dur_b = float(cue.get("duration_beats") or default_beats)
-                sec_bars = max(4, min(16, int(round(dur_b / 4.0))))
+                sec_bars = max(4, min(32, int(round(dur_b / 4.0))))
                 matched_sections.append({
                     "name": str(cue.get("name") or canon_name),
                     "start_beat": float(cue.get("time") or 0.0),
@@ -937,6 +973,8 @@ def is_team_composition_intent(text: str) -> bool:
         "トラックを足して", "パートを追加", "重ねて", "サイドチェイン", "sidechain",
         "オートメーション", "automation", "フィルターを動か", "展開", "構成", "イントロから",
         "聞いて", "聴いて", "視聴", "コード進行に合う", "コードに合わせて", "コードに合う",
+        "同じコード", "コード進行", "膨らま", "膨らめ", "厚みを", "豪華に", "やり直し", "作り直し",
+        "3連", "３連", "pf",
     ]
     return any(kw in t for kw in team_keywords)
 
@@ -954,6 +992,7 @@ async def run_team_session(
     """
     Main entrypoint when Jinbei acts as Commander & Cheerleader for the AI Car Team!
     """
+    global _last_generated_track_names, _last_requested_part_roles
     t_low = prompt_text.lower()
 
     # --- SPECIAL CASE 1: NON-DESTRUCTIVE .ALS STRIP SILENCE (0 LLM TOKENS!) ---
@@ -1147,38 +1186,87 @@ async def run_team_session(
     is_multi_section = len(target_sections) >= 2
     matched_marker = target_sections[0] if len(target_sections) == 1 else None
 
-    # --- PHASE 0: STUDIO SECTION LISTENING & MULTIMODAL CHORD EXTRACTION ---
-    if listen_mode:
-        listen_label = str(listen_ref_section.get("name")) if (listen_ref_section and not listen_ref_section.get("needs_marker")) else "現在のセクション"
-        l_start = float(listen_ref_section["start_beat"]) if (listen_ref_section and not listen_ref_section.get("needs_marker")) else None
-        l_beats = float(listen_ref_section["beats"]) if (listen_ref_section and not listen_ref_section.get("needs_marker")) else 32.0
-        want_audition = any(k in t_low for k in ["聞いて", "聴いて", "視聴", "きいて"])
+    is_redo_request = any(k in t_low for k in ["やり直し", "作り直し", "違うよ", "直して", "もう1回", "もう一回"])
+    is_expand_request = any(k in t_low for k in ["膨らま", "膨らめ", "厚みを", "豪華に", "重ねて", "足して", "追加"])
+    requested_roles, is_strict_only = detect_explicit_part_requests(prompt_text)
+    if is_redo_request and not requested_roles and _last_requested_part_roles:
+        requested_roles = list(_last_requested_part_roles)
+        is_strict_only = True
+    redo_exclude_tracks = list(_last_generated_track_names) if _last_generated_track_names else []
 
-        listener_preview_car = next(
-            (cid for cid, cfg in active_team.items() if cfg["provider"] in ("cloud_openai", "cloud_gemini")),
-            lead_car_id,
-        )
+    # --- PHASE 0: ALWAYS-ON SESSION STATE & SECTION HARMONY INSPECTION ---
+    # Even when the user doesn't explicitly say "聞いて" (e.g. "1Aを膨らめて", "ストリングス足して"),
+    # ALWAYS inspect existing tracks/MIDI/audio in the reference or target section first!
+    ref_sec_obj = (
+        listen_ref_section
+        if (listen_ref_section and not listen_ref_section.get("needs_marker"))
+        else (target_sections[0] if (target_sections and not target_sections[0].get("needs_marker")) else None)
+    )
+    listen_label = str(ref_sec_obj.get("name")) if ref_sec_obj else "現在のセクション"
+    l_start = float(ref_sec_obj["start_beat"]) if ref_sec_obj else None
+    l_beats = float(ref_sec_obj["beats"]) if ref_sec_obj else 32.0
+    want_audition = any(k in t_low for k in ["聞いて", "聴いて", "視聴", "きいて"])
+
+    session_state_info: Dict[str, Any] = {"active_tracks": [], "existing_roles": [], "prompt_summary": ""}
+    target_section_state_line = ""
+
+    listener_preview_car = next(
+        (cid for cid, cfg in active_team.items() if cfg["provider"] in ("cloud_openai", "cloud_gemini")),
+        lead_car_id,
+    )
+    if listen_mode or is_expand_request:
         await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": [listener_preview_car]})
+        status_verb = "聴いてコード進行とタイミングを解析" if want_audition else "の現状トラックとコード進行を確認"
         await broadcast_fn({
             "type": "DOG_ADVICE",
-            "advice": f"🎧 まずは『{listen_label}』を聴いて、コード進行とサウンドの雰囲気を解析するワン！耳を澄ませるワン〜！🐕",
+            "advice": f"🎧 まずは『{listen_label}』{status_verb}するワン！しっかり合わせるワン〜！🐕",
         })
-        await broadcast_fn({"type": "STATUS", "msg": f">>> 🎧 LISTENING TO '{listen_label}' & ANALYZING CHORDS..."})
+        await broadcast_fn({"type": "STATUS", "msg": f">>> 🎧 INSPECTING '{listen_label}' & LOCKING HARMONY..."})
 
-        try:
-            async with httpx.AsyncClient(timeout=15.0) as l_cli:
-                insp_resp = await l_cli.post(
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as l_cli:
+            insp_resp = await l_cli.post(
+                "http://localhost:8005/api/v1/ableton/execute",
+                json={
+                    "action": "inspect_section_context",
+                    "params": {
+                        "start_beat": l_start,
+                        "duration_beats": l_beats,
+                        "audition": want_audition,
+                    },
+                },
+            )
+            insp_data = (insp_resp.json().get("data") or {})
+            session_state_info = summarize_section_arrangement(
+                listen_label, insp_data, exclude_track_names=redo_exclude_tracks
+            )
+
+            # If referencing another section (e.g. "1Aはサビと同じコード進行でアレンジして"), also inspect target section tracks silently!
+            if (
+                target_sections
+                and not target_sections[0].get("needs_marker")
+                and ref_sec_obj
+                and abs(float(target_sections[0]["start_beat"]) - float(ref_sec_obj["start_beat"])) > 0.5
+            ):
+                tgt_insp_resp = await l_cli.post(
                     "http://localhost:8005/api/v1/ableton/execute",
                     json={
                         "action": "inspect_section_context",
                         "params": {
-                            "start_beat": l_start,
-                            "duration_beats": l_beats,
-                            "audition": want_audition,
+                            "start_beat": float(target_sections[0]["start_beat"]),
+                            "duration_beats": float(target_sections[0]["beats"]),
+                            "audition": False,
                         },
                     },
                 )
-                insp_data = (insp_resp.json().get("data") or {})
+                tgt_insp_data = (tgt_insp_resp.json().get("data") or {})
+                tgt_sum = summarize_section_arrangement(
+                    str(target_sections[0]["name"]), tgt_insp_data, exclude_track_names=redo_exclude_tracks
+                )
+                target_section_state_line = tgt_sum.get("prompt_summary") or ""
+
+            has_existing_section_media = bool(insp_data.get("midi_tracks")) or bool(insp_data.get("audio_clips"))
+            if listen_mode or has_existing_section_media:
                 listened_harmony_report = await listen_and_analyze_section(
                     section_name=listen_label,
                     bpm=current_bpm,
@@ -1189,11 +1277,12 @@ async def run_team_session(
                     audio_clips=insp_data.get("audio_clips") or [],
                     active_team=active_team,
                     keys=keys,
+                    exclude_track_names=redo_exclude_tracks,
                 )
                 if listened_harmony_report.get("detected_key"):
                     current_key = str(listened_harmony_report["detected_key"])
-        except Exception as listen_err:
-            print(f"⚠️ [SECTION LISTEN] {listen_err}")
+    except Exception as listen_err:
+        print(f"⚠️ [SECTION INSPECT/LISTEN] {listen_err}")
 
     marker_context_line = ""
     if is_multi_section:
@@ -1273,10 +1362,51 @@ async def run_team_session(
         allow_bpm_change = False
 
     listened_chord_line = ""
-    if listened_harmony_report and listened_harmony_report.get("chord_summary"):
+    beat_map_text = str((listened_harmony_report or {}).get("beat_map_text") or "")
+    if listened_harmony_report and (beat_map_text or listened_harmony_report.get("chord_summary")):
         listened_chord_line = (
-            f"LISTENED REFERENCE CHORD PROGRESSION (MUST FOLLOW THIS HARMONY): "
-            f"{listened_harmony_report['chord_summary']} (Key: {current_key}).\n"
+            f"REFERENCE CHORD PROGRESSION SUMMARY: {listened_harmony_report.get('chord_summary')} (Key: {current_key}).\n"
+            f"EXACT BEAT-BY-BEAT CHORD TIMELINE (MUST LOCK TO THESE EXACT CHORD CHANGE BEATS): {beat_map_text or listened_harmony_report.get('chord_summary')}\n"
+        )
+
+    use_triplet_feel = (
+        bool((listened_harmony_report or {}).get("triplet_feel"))
+        or any(k in t_low for k in ["3連", "３連", "三連", "triplet", "シャッフル", "shuffle", "6/8", "12/8"])
+    )
+    triplet_rule_line = (
+        "RHYTHMIC SUBDIVISION: This song uses a 3連符 (Triplet) feel! Design parts with triplet subdivisions (0.0, 0.333, 0.667) rather than straight 16th EDM grids.\n"
+        if use_triplet_feel
+        else ""
+    )
+
+    existing_session_block = "\n".join(
+        x for x in [session_state_info.get("prompt_summary", ""), target_section_state_line] if x
+    )
+    if existing_session_block:
+        existing_session_block += "\n"
+
+    default_plan_bars = (
+        max(4, min(32, int(target_sections[0]["bars"])))
+        if len(target_sections) == 1
+        else (max(4, min(32, max(int(s["bars"]) for s in target_sections))) if is_multi_section else 8)
+    )
+
+    part_constraint_rule = "4. Choose 1 to 4 parts depending on the request and Existing Active Tracks.\n"
+    if is_strict_only and requested_roles:
+        part_constraint_rule = (
+            f"4. STRICT PART CONSTRAINT: The user explicitly requested ONLY {requested_roles}. "
+            f"Output ONLY part(s) matching {requested_roles}! Do NOT add unrequested drums, 808s, bass, or extra tracks!\n"
+        )
+    elif is_expand_request:
+        part_constraint_rule = (
+            "4. EXPANSION / FLESH-OUT MODE: Carefully inspect 'Existing Active Tracks' above! "
+            "Add ONLY 1 to 3 complementary parts that enrich the existing arrangement without clashing or duplicating dense tracks "
+            "(e.g. Strings, warm Pad/Keys, subtle Bass or acoustic/brush percussion — NEVER drop heavy 808 trap drums onto an acoustic/ballad project!). "
+            "Explicitly mention the existing tracks you found in 'discussion'!\n"
+        )
+    if is_redo_request and redo_exclude_tracks:
+        part_constraint_rule += (
+            f"   REDO MODE: Reuse existing AI track name(s) {redo_exclude_tracks} where roles match so old clips are cleanly overwritten in place!\n"
         )
 
     # Step 1: Compact Blueprint Planning + AI Roundtable Strategy Discussion!
@@ -1284,7 +1414,9 @@ async def run_team_session(
         "You are Jinbei's Chief Music Architect leading a Multi-AI Producer Team for Ableton Live.\n"
         f"Active AI Team Roster: {roster_for_llm}\n"
         f"Current Ableton State: BPM={locked_bpm}, Key={current_key}.\n"
+        f"{existing_session_block}"
         f"{listened_chord_line}"
+        f"{triplet_rule_line}"
         f"{marker_context_line}"
         f"{synths_line}\n"
         f"{presets_line}\n"
@@ -1292,25 +1424,23 @@ async def run_team_session(
         "RULES:\n"
         "1. Output ONLY valid JSON. No markdown prose.\n"
         f"2. CRITICAL: Set \"bpm\" to EXACTLY {locked_bpm}. Do NOT alter the song's BPM!\n"
-        "3. Keep bars=8 (32 beats) unless user asks for 4 bars (16 beats).\n"
-        "4. Choose 1 to 4 parts depending on the request (drums, bass, chords/strings, lead or sample_loop).\n"
-        "5. For 'instrument', pick an installed synth/device from Available Instruments (e.g. 'Drum Rack', 'Serum', 'Serum 2', 'Wavetable', 'Drift', 'Electric', 'Operator'), "
+        f"3. Set \"bars\" to {default_plan_bars} ({default_plan_bars * 4} beats) unless user explicitly asks for a different bar count.\n"
+        f"{part_constraint_rule}"
+        "5. For 'instrument', pick an installed synth/device from Available Instruments (e.g. 'Drum Rack', 'Serum', 'Serum 2', 'Wavetable', 'Drift', 'Electric', 'Operator', 'BBC Symphony Orchestra'), "
         "set 'patch_style' from ['drums_punch', 'reese_bass', 'sub_bass', 'chill_keys', 'dramatic_strings', 'lush_pad', 'synth_lead'], "
-        "set 'sidechain' true on bass/pad/chord parts when drums are present (so Compressor sidechains from Drums/Kick), "
-        "and set 'automation_shape' from ['swell', 'riser', 'lfo_wave', 'fall', 'none'] for dynamic filter cutoff movement.\n"
+        "set 'sidechain' true on bass/pad/chord parts ONLY when dance/hiphop drums are active (false for acoustic ballads without heavy kick), "
+        "and set 'automation_shape' from ['swell', 'riser', 'lfo_wave', 'fall', 'none'] for dynamic filter/expression movement.\n"
         "6. Include 'discussion': 2 to 4 short, lively Japanese studio dialogue turns between active cars in Active AI Team Roster "
-        "discussing chords, frequency/sidechain pocket, synth sound design, and section feel!\n"
+        "discussing existing session tracks, exact chord-change beat timing, sound design, and section feel!\n"
         "JSON SCHEMA:\n"
-        f'{{"bpm": {locked_bpm}, "key": "{current_key}", "bars": 8, "chord_summary": "Fm7 - DbMaj7 - Bbm7 - C7", '
+        f'{{"bpm": {locked_bpm}, "key": "{current_key}", "bars": {default_plan_bars}, "chord_summary": "Bm7 - A/C# → D - Gmaj7 - F#7", '
         '"sections": ["Intro", "1A"], '
         '"discussion": ['
-        f'{{"car_id": "{lead_car_id}", "to": "team", "say": "キーは{current_key}・{int(round(locked_bpm))}BPMで、エモーショナルなコード進行を組んだよ！ロー帯域を空けるからベースとドラムでグルーヴを作って！"}},'
-        '{"car_id": "red", "to": "blue", "say": "了解！キックのパンチを出すから、ベース側にサイドチェインを掛けて後半に向けてフィルターが開くオートメーションを入れよう！"}'
+        f'{{"car_id": "{lead_car_id}", "to": "team", "say": "既存のピアノとボーカルを確認したよ！{current_key}・{int(round(locked_bpm))}BPMのコードチェンジ位置にピタッと合わせてアレンジを組もう！"}},'
+        '{"car_id": "blue", "to": "yellow", "say": "了解！ボーカル帯域を邪魔しないボイシングで、小節途中のコード変化にも正確に追従するストリングスを描くね！"}'
         '], '
         '"parts": ['
-        '{"part_id": "drums", "type": "midi", "track_name": "DnB Drums", "instrument": "Drum Rack", "patch_style": "drums_punch", "is_drum": true, "is_strings": false, "sidechain": false, "automation_shape": "none", "brief": "2-step punchy DnB kick(36), heavy snare(38) on beat 2 & 4, ghost snares, fast hats(42)"},'
-        '{"part_id": "bass", "type": "midi", "track_name": "Reese Bass", "instrument": "Serum", "patch_style": "reese_bass", "is_drum": false, "is_strings": false, "sidechain": true, "automation_shape": "riser", "brief": "Dark sustaining Reese bassline following chord roots with filter riser"},'
-        '{"part_id": "sample", "type": "sample_loop", "track_name": "Splice Loop", "search_query": "chill lofi rhodes loop"}'
+        '{"part_id": "strings", "type": "midi", "track_name": "Strings", "instrument": "Wavetable", "patch_style": "dramatic_strings", "is_drum": false, "is_strings": true, "sidechain": false, "automation_shape": "swell", "brief": "Warm expressive strings locking onto every chord change beat"}'
         "]}"
     )
 
@@ -1364,20 +1494,80 @@ async def run_team_session(
 
     # Strictly preserve current Ableton BPM unless user explicitly asked for a new numeric BPM!
     target_bpm = locked_bpm if not allow_bpm_change else float(plan.get("bpm") or locked_bpm)
-    target_key = str(plan.get("key") or current_key or "C Minor")
+    target_key = str((listened_harmony_report or {}).get("detected_key") or plan.get("key") or current_key or "C Minor")
     if len(target_sections) == 1:
-        bars = max(4, min(16, int(target_sections[0]["bars"])))
+        bars = max(4, min(32, int(target_sections[0]["bars"])))
     elif is_multi_section:
-        bars = max(4, min(16, max(int(s["bars"]) for s in target_sections)))
+        bars = max(4, min(32, max(int(s["bars"]) for s in target_sections)))
     else:
-        bars = max(4, min(16, int(plan.get("bars") or 8)))
+        bars = max(4, min(32, int(plan.get("bars") or default_plan_bars)))
     clip_beats = float(bars * 4)
     chord_summary = str(
         (listened_harmony_report or {}).get("chord_summary")
         or plan.get("chord_summary")
         or ""
     )
-    parts: List[Dict[str, Any]] = plan.get("parts") or []
+    active_chord_timeline: List[Dict[str, Any]] = list(
+        (listened_harmony_report or {}).get("chord_timeline") or []
+    )
+    if not active_chord_timeline and chord_summary:
+        active_chord_timeline = _timeline_from_parsed_segments(None, chord_summary, clip_beats)
+
+    parts: List[Dict[str, Any]] = list(plan.get("parts") or [])
+
+    def _infer_plan_part_role(p_obj: Dict[str, Any]) -> str:
+        if p_obj.get("type") == "sample_loop":
+            return "sample"
+        if p_obj.get("is_drum"):
+            return "drums"
+        if p_obj.get("is_strings"):
+            return "strings"
+        joined = f"{p_obj.get('part_id', '')} {p_obj.get('track_name', '')} {p_obj.get('patch_style', '')}".lower()
+        if any(k in joined for k in ("string", "orch", "ストリングス", "弦")):
+            return "strings"
+        if any(k in joined for k in ("drum", "kick", "beat", "perc")):
+            return "drums"
+        if any(k in joined for k in ("bass", "sub", "reese")):
+            return "bass"
+        if any(k in joined for k in ("lead", "melody")):
+            return "melody"
+        return "chords"
+
+    # Enforce strict requested-part filter so e.g. "ストリングス打ち込んで" NEVER adds unrequested 808 drums or bass!
+    if is_strict_only and requested_roles:
+        filtered_parts = [p for p in parts if _infer_plan_part_role(p) in requested_roles]
+        if not filtered_parts:
+            orch_synth = next(
+                (s for s in installed_synths if any(k in s.lower() for k in ("bbc", "spitfire", "strings", "labs", "kontakt", "omnisphere"))),
+                "Wavetable",
+            )
+            keys_synth = "Electric" if "Electric" in installed_synths else "Wavetable"
+            bass_synth = "Serum" if "Serum" in installed_synths else "Wavetable"
+            role_defaults = {
+                "strings": {"part_id": "strings", "type": "midi", "track_name": "AI Strings", "instrument": orch_synth, "patch_style": "dramatic_strings", "is_drum": False, "is_strings": True, "sidechain": False, "automation_shape": "swell", "brief": prompt_text},
+                "chords": {"part_id": "chords", "type": "midi", "track_name": "AI Piano & Keys", "instrument": keys_synth, "patch_style": "chill_keys", "is_drum": False, "is_strings": False, "sidechain": False, "automation_shape": "swell", "brief": prompt_text},
+                "bass": {"part_id": "bass", "type": "midi", "track_name": "AI Bass", "instrument": bass_synth, "patch_style": "sub_bass", "is_drum": False, "is_strings": False, "sidechain": False, "automation_shape": "none", "brief": prompt_text},
+                "drums": {"part_id": "drums", "type": "midi", "track_name": "AI Drums", "instrument": "Drum Rack", "patch_style": "drums_punch", "is_drum": True, "is_strings": False, "sidechain": False, "automation_shape": "none", "brief": prompt_text},
+                "melody": {"part_id": "melody", "type": "midi", "track_name": "AI Counter Lead", "instrument": "Drift", "patch_style": "synth_lead", "is_drum": False, "is_strings": False, "sidechain": False, "automation_shape": "swell", "brief": prompt_text},
+                "sample": {"part_id": "sample", "type": "sample_loop", "track_name": "Splice Loop", "search_query": prompt_text},
+            }
+            filtered_parts = [dict(role_defaults[r]) for r in requested_roles if r in role_defaults]
+        parts = filtered_parts
+
+    # On Redo ("やり直して"), reuse previous AI track names of matching roles so build_midi_part overwrites old clips cleanly!
+    if is_redo_request and redo_exclude_tracks:
+        used_prev: set = set()
+        for p_obj in parts:
+            p_role = _infer_plan_part_role(p_obj)
+            for prev_tn in redo_exclude_tracks:
+                if prev_tn in used_prev:
+                    continue
+                prev_role = classify_track_role(prev_tn)
+                if prev_role == p_role or (p_role == "chords" and prev_role == "harmony_or_synth") or len(redo_exclude_tracks) == len(parts) == 1:
+                    p_obj["track_name"] = prev_tn
+                    used_prev.add(prev_tn)
+                    break
+
     allowed_pcs = get_allowed_pitch_classes(target_key)
 
     # Assign each part to the best available car!
@@ -1503,37 +1693,58 @@ async def run_team_session(
 
         is_drum = bool(part.get("is_drum"))
         is_strings = bool(part.get("is_strings")) or ("string" in (part.get("track_name") or "").lower())
+        part_role = _infer_plan_part_role(part)
+        lead_range = (listened_harmony_report or {}).get("lead_range")
+        vocal_pocket_hint = (
+            f"Existing Lead/Vocal occupies MIDI pitches {lead_range[0]}..{lead_range[1]}; voice accompaniment smoothly around it without clashing! "
+            if (isinstance(lead_range, list) and len(lead_range) == 2 and not is_drum)
+            else ""
+        )
+        triplet_part_hint = (
+            "RHYTHM: 3連符 (Triplet Feel)! Use triplet beat offsets (0.0, 0.333, 0.667, 1.0, 1.333, 1.667...) for rhythmic movement and fills! "
+            if use_triplet_feel
+            else ""
+        )
+        exact_beat_chord_rule = (
+            f"EXACT BEAT-BY-BEAT CHORD SCHEDULE (CHANGE CHORD TONES ON THESE EXACT BEATS FROM 0.0 TO {clip_beats:.1f}):\n{beat_map_text}\n"
+            if (beat_map_text and not is_drum)
+            else ""
+        )
 
         if is_drum:
             note_rule = (
                 "GM Drum Rack pitches ONLY: 36=Kick, 38=Snare, 39=Clap, 42=ClosedHat, 46=OpenHat, 49=Crash. "
-                f"Generate a full {bars}-bar ({int(clip_beats)} beats) groove."
+                f"Generate a full {bars}-bar ({int(clip_beats)} beats) groove covering beat 0.0 through {clip_beats:.1f}. {triplet_part_hint}"
             )
             schema_hint = (
-                '{"team_comment": "キックとスネアのポケットを固めたよ！ベース側にサイドチェイン用のトリガー送るね！", '
-                '"notes": [[36, 0.0, 0.25, 112], [42, 0.5, 0.2, 78], [38, 1.0, 0.25, 118]]}'
+                '{"team_comment": "曲のノリに合わせてキックとスネアのポケットを固めたよ！", '
+                '"notes": [[36, 0.0, 0.25, 102], [42, 0.5, 0.2, 74], [38, 2.0, 0.25, 108]]}'
             )
         elif is_strings:
             note_rule = (
-                f"Key={target_key} (allowed pitch classes mod 12: {allowed_pcs}). Total={int(clip_beats)} beats. "
-                "Include rich string voicings (C3=48 to C6=84) AND articulation tag per note from "
+                f"Key={target_key} (scale pitch classes: {allowed_pcs}; ALWAYS use exact chord tones of each active chord in the schedule below, including borrowed/dominant tones like A# on F#7!). "
+                f"Total={int(clip_beats)} beats ({bars} bars, cover the ENTIRE 0.0..{clip_beats:.1f} timeline!). "
+                "Re-articulate or voice-lead notes cleanly at EVERY chord change beat in the schedule! "
+                f"{vocal_pocket_hint}{triplet_part_hint}"
+                "Include expressive string voicings (C3=48 to C6=84) AND articulation tag per note from "
                 "['legato', 'sustain', 'spiccato', 'pizzicato', 'tremolo', 'marcato']."
             )
             schema_hint = (
                 '{"expression_arc": "cinematic_swell", "automation_shape": "swell", '
-                '"team_comment": "レガートとスピッカートを織り交ぜて、後半に向けてダイナミクスが盛り上がるストリングスを書いたよ！", '
-                '"notes": [{"pitch": 60, "time": 0.0, "duration": 2.0, "velocity": 86, "articulation": "legato"}]}'
+                '"team_comment": "コードが切り替わる拍タイミングにピタッと合わせて、スムーズにボイスリーディングするストリングスを書いたよ！", '
+                '"notes": [{"pitch": 59, "time": 0.0, "duration": 4.0, "velocity": 84, "articulation": "legato"}]}'
             )
         else:
             note_rule = (
-                f"Key={target_key} (ONLY use pitch classes mod 12: {allowed_pcs}). "
-                f"Chords: {chord_summary}. Total={int(clip_beats)} beats ({bars} bars). "
-                "Beat 0.0 is bar 1 beat 1; 4.0 is bar 2 beat 1."
+                f"Key={target_key} (scale pitch classes: {allowed_pcs}; ALWAYS honor exact chord tones of each active chord in the schedule below!). "
+                f"Chords: {chord_summary}. Total={int(clip_beats)} beats ({bars} bars, cover ALL beats 0.0..{clip_beats:.1f}). "
+                "Beat 0.0 is bar 1 beat 1; 4.0 is bar 2 beat 1. Change harmony/roots on the EXACT beats specified in the chord schedule! "
+                f"{vocal_pocket_hint}{triplet_part_hint}"
             )
             schema_hint = (
                 '{"cutoff_norm": 0.42, "resonance_norm": 0.2, "automation_shape": "swell", '
-                '"team_comment": "コード感に寄り添うフレーズを組んで、フィルターCutoffが滑らかに動くオートメーションも仕込んだよ！", '
-                '"notes": [[36, 0.0, 1.75, 100], [36, 2.5, 1.25, 92]]}'
+                '"team_comment": "コードチェンジのタイミングに1拍のズレもなく寄り添うフレーズを組んだよ！", '
+                '"notes": [[47, 0.0, 2.0, 94], [49, 4.0, 2.0, 92]]}'
             )
 
         teammates_line = ", ".join(
@@ -1551,17 +1762,20 @@ async def run_team_session(
         part_sys = (
             f"You are {car_jp} ({prov_jp} / {agent['model']}), specialist composer in an Ableton AI Team.\n"
             f"Teammates working with you: {teammates_line or 'Solo'}.\n"
+            f"{existing_session_block}"
             f"BPM={target_bpm}, Key={target_key}, Chords={chord_summary}.\n"
+            f"{exact_beat_chord_rule}"
             f"{note_rule}\n"
             f"{multi_sec_instruction}"
-            "Include 'team_comment' in natural friendly Japanese talking to your AI teammates about how your part locks in with theirs!\n"
+            "Include 'team_comment' in natural friendly Japanese talking to your AI teammates about how your part locks in with existing tracks & chord changes!\n"
             "Output ONLY compact valid JSON matching:\n"
             f"{schema_hint}\n"
             "Note array format: [pitch_int, start_beat_float, duration_beats_float, velocity_int]."
         )
         part_user = f"Track: {part.get('track_name')} | Instrument: {part.get('instrument')} | Brief: {part.get('brief')} | Request: {prompt_text}"
 
-        part_max_tokens = min(3200, 1250 + 650 * len(target_sections)) if is_multi_section else 1650
+        scale_for_bars = max(0, int((bars - 8) * 90))
+        part_max_tokens = min(3800, 1350 + scale_for_bars + (650 * len(target_sections) if is_multi_section else 0))
 
         last_exc: Optional[Exception] = None
         parsed = None
@@ -1621,8 +1835,13 @@ async def run_team_session(
 
                 if t_val < 0 or t_val >= limit_beats:
                     continue
-                p_val = snap_pitch_to_scale(p_val, allowed_pcs, is_drum=is_drum)
-                if t_val > 0.05 and (t_val * 2) % 1.0 != 0:
+                if is_drum or not active_chord_timeline:
+                    p_val = snap_pitch_to_scale(p_val, allowed_pcs, is_drum=is_drum)
+                else:
+                    p_val = max(0, min(127, p_val))
+                frac_t = t_val - int(t_val)
+                is_triplet_sub = 0.28 <= frac_t <= 0.39 or 0.61 <= frac_t <= 0.72
+                if not use_triplet_feel and not is_triplet_sub and t_val > 0.05 and (t_val * 2) % 1.0 != 0:
                     t_val = max(0.0, t_val + random.uniform(-habit_swing * 0.5, habit_swing))
                 v_adj = max(20, min(126, int(round(v_val * vel_scale_loc))))
                 nd: Dict[str, Any] = {
@@ -1635,6 +1854,15 @@ async def run_team_session(
                 if art_val:
                     nd["articulation"] = art_val
                 out_notes.append(nd)
+
+            if not is_drum and active_chord_timeline and out_notes:
+                out_notes = align_notes_to_chord_timeline(
+                    out_notes,
+                    chord_timeline=active_chord_timeline,
+                    allowed_key_pcs=allowed_pcs,
+                    part_role=part_role,
+                    clip_beats=limit_beats,
+                )
             return out_notes
 
         raw_sections_map = parsed.get("sections_notes") if isinstance(parsed, dict) and isinstance(parsed.get("sections_notes"), dict) else {}
@@ -1676,7 +1904,7 @@ async def run_team_session(
                 if bespoke_clean:
                     per_section_notes[s_name] = bespoke_clean
                 else:
-                    per_section_notes[s_name] = adapt_notes_for_section(
+                    adapted_sec = adapt_notes_for_section(
                         cleaned_notes,
                         section_name=s_name,
                         sec_idx=s_idx,
@@ -1685,6 +1913,15 @@ async def run_team_session(
                         target_beats=s_beats,
                         is_drum=is_drum,
                     )
+                    if not is_drum and active_chord_timeline and adapted_sec:
+                        adapted_sec = align_notes_to_chord_timeline(
+                            adapted_sec,
+                            chord_timeline=active_chord_timeline,
+                            allowed_key_pcs=allowed_pcs,
+                            part_role=part_role,
+                            clip_beats=s_beats,
+                        )
+                    per_section_notes[s_name] = adapted_sec
             if not cleaned_notes and per_section_notes:
                 cleaned_notes = next((ns for ns in per_section_notes.values() if ns), [])
 
@@ -2076,6 +2313,12 @@ async def run_team_session(
     await broadcast_fn({"type": "TEAM_CARS_UPDATE", "cars": []})
 
     if executed_summaries:
+        _last_generated_track_names = list(
+            dict.fromkeys([str(t.get("track_name") or "") for t in expected_tracks_for_qa if t.get("track_name")])
+        )
+        _last_requested_part_roles = list(
+            dict.fromkeys([_infer_plan_part_role(p) for p in parts])
+        )
         summary_txt = "、".join(executed_summaries)
         final_msg = f"お待たせだワン！！AIチームの会議〜打ち込み〜最終検品までオールクリアだワン！🎉\nAbletonに {summary_txt} を構築して再生したワン！"
         await emit_team_chat(
